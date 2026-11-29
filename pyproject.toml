@@ -1,6 +1,6 @@
 [project]
 name = "hermes-omo-plugin"
-version = "0.5.0"
+version = "0.5.1"
 description = "Native OMO multi-agent orchestration for Hermes Agent"
 requires-python = ">=3.11"
 
