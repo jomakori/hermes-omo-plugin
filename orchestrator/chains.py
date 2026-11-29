@@ -37,6 +37,12 @@ HOP_REASON_UNVERIFIABLE = "unverifiable"
 # is not a failure and never spends the fallback budget; it rides the hop trail
 # so a chain shorter than the configured one says where the rest went.
 HOP_REASON_SAME_LAYER = "same_layer"
+# A hop the bench had taken out of the chain but that had to go back in because
+# trimming had left the walk with nowhere to fall back to (see
+# `ChainResolver.policy`). It is attempted like any other hop; this reason only
+# says why it was out of the chain for a while, so the trail does not read as
+# though the operator's own order was respected while the bench was ignored.
+HOP_REASON_BENCHED = "benched"
 
 # --- provider layers --------------------------------------------------------
 #
@@ -133,21 +139,21 @@ def layer_of(model: str) -> str:
     return alias
 
 
-def collapse_same_layer(chain: Sequence[str]) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+def collapse_same_layer(chain: Sequence[str]) -> tuple[tuple[str, ...], tuple[tuple[str, str, str], ...]]:
     """Drop hops served by the same layer as the hop kept just before them.
 
     Hop 1 is always kept, and the surviving hops keep their configured order.
     The second element names every dropped hop against the kept hop it repeated
-    (`skipped_model, kept_model`) so the hop trail can say where the length
-    went instead of silently reporting a chain the operator never wrote.
+    (`skipped_model, kept_model, reason`) so the hop trail can say where the
+    length went instead of silently reporting a chain the operator never wrote.
     """
     kept: list[str] = []
-    skipped: list[tuple[str, str]] = []
+    skipped: list[tuple[str, str, str]] = []
     for model in chain:
         if not kept or layer_of(model) != layer_of(kept[-1]):
             kept.append(model)
         else:
-            skipped.append((model, kept[-1]))
+            skipped.append((model, kept[-1], HOP_REASON_SAME_LAYER))
     return tuple(kept), tuple(skipped)
 
 
@@ -190,10 +196,10 @@ def reset_at(message: str | None, *, now: float | None = None) -> float | None:
 def _seat_is_drained(reason: str | None) -> bool:
     """True when a hop's reason says the account itself is out, not this hop.
 
-    A rate limit is deliberately absent. A bare 429 is usually a momentary
-    spike that says nothing about the subscription, and taking a whole provider
-    out for one would over-reach. When a rate limit *is* a drained window, the
-    refusal names its reset and is benched on that evidence instead.
+    A rate limit is deliberately absent, and stays absent even when the refusal
+    names a reset: LiteLLM puts a retry window on its 429 bodies, so trusting
+    that time would turn one burst into a bench on the whole layer. A 429 cools
+    the one alias down and the next walk tries it again.
     """
     return str(reason or "") in (HOP_REASON_PROVIDER_UNUSABLE, HOP_REASON_BILLING)
 
@@ -388,11 +394,13 @@ class FallbackState:
     # Per-hop outcome of this walk, in order, as {model, reason}: copied onto the
     # worker row so a cascade is legible after the fact.
     hop_history: list[dict[str, str]] = field(default_factory=list)
-    # Hops dropped at build time for sharing a layer with the hop kept before
-    # them, as (dropped_model, kept_model). They were never attempted, so they
-    # stay out of `chain`, `current_index` and `attempt_count`; `trace` splices
-    # them back into the trail where the chain had them.
-    skipped: tuple[tuple[str, str], ...] = ()
+    # Hops left out of `chain` when the walk was built, as
+    # (dropped_model, kept_model, reason): either dropped for sharing a layer
+    # with the hop before them, or benched and then put back anyway because the
+    # bench had left the walk with nowhere to go. They stay out of
+    # `current_index` and `attempt_count`; `trace` splices them into the trail
+    # where the chain had them, with the reason they were left out.
+    skipped: tuple[tuple[str, str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if not self.original and self.chain:
@@ -439,9 +447,11 @@ class FallbackState:
     ) -> None:
         """Bench the model and record why this hop was abandoned.
 
-        When the reason says the seat itself is unusable, the bench widens from
-        this alias to its whole layer and lasts as long as the refusal says:
-        the reset it names, or a bounded window when it names none. Widening to
+        Only an account-level drain widens the bench from this alias to its
+        whole layer - `HOP_REASON_BILLING`, or `HOP_REASON_PROVIDER_UNUSABLE` -
+        and it lasts as long as the refusal says: the reset it names, or a
+        bounded window when it names none. A rate limit never widens, whatever
+        time its body carries: a 429 is one alias meeting one burst. Widening to
         the layer - not to the brand - is what keeps a drained Go plan from
         deleting the direct key's hop out of the same walk.
         """
@@ -452,11 +462,14 @@ class FallbackState:
         # Two things bench a whole layer, and both are evidence the drain
         # belongs to the layer rather than to this hop: a refusal that names
         # when its window refills (Claude's rolling five hours), or one that
-        # says the account is out with no time attached (a quota drain). A bare
-        # 429 is neither, so it stays a cooldown on the one model.
+        # says the account is out with no time attached (a quota drain). Both
+        # arrive tagged as an account-level reason - a 429 is neither, however
+        # much its body has to say about retry windows, so it stays a cooldown
+        # on the one model and the sibling alias stays in every later walk.
+        if not _seat_is_drained(reason):
+            return
         reset = reset_at(message, now=current)
-        if reset is not None or _seat_is_drained(reason):
-            bench_layer(layer_of(model), reset or (current + BOUNDED_BENCH_SECONDS), now=current)
+        bench_layer(layer_of(model), reset or (current + BOUNDED_BENCH_SECONDS), now=current)
 
     def record_success(self, model: str) -> None:
         """Record the hop that served the request — where this walk exited."""
@@ -472,19 +485,25 @@ class FallbackState:
         it, and it spent none of the fallback budget.
         """
         trail: list[dict[str, str]] = []
-        pending = list(self.skipped)
+        # Only same-layer drops are rendered. A benched hop that had to be put
+        # back is a live hop of the chain, so its own hop entry already says what
+        # it answered; rendering it again would double-count a hop the walk may
+        # well have reached. The bench still shows in `skipped`, which is what
+        # says the configured chain was longer than the one on the wire.
+        pending = [entry for entry in self.skipped if entry[2] != HOP_REASON_BENCHED]
         for hop in self.hop_history:
             trail.append(hop)
             served = canonical_model(str(hop.get("model") or ""))
-            for skipped in tuple(pending):
-                if canonical_model(skipped[1]) == served:
-                    trail.append({"model": bare_alias(skipped[0]), "reason": HOP_REASON_SAME_LAYER})
-                    pending.remove(skipped)
+            for entry in tuple(pending):
+                dropped, keeper, reason = entry
+                if canonical_model(keeper) == served:
+                    trail.append({"model": bare_alias(dropped), "reason": reason})
+                    pending.remove(entry)
         # A dropped hop whose keeper the walk never reached (a stage that failed
         # on hop 1) leads the trail rather than closing it: the last entry must
         # stay the hop the walk actually ended on, which is what the retry
         # policy reads to decide why the stage stopped.
-        trail[:0] = [{"model": bare_alias(dropped), "reason": HOP_REASON_SAME_LAYER} for dropped, _kept in pending]
+        trail[:0] = [{"model": bare_alias(dropped), "reason": reason} for dropped, _kept, reason in pending]
         return trail
 
     def primary_if_recovered(self, *, now: float | None = None) -> str | None:
@@ -558,7 +577,22 @@ class ChainResolver:
         # sharing the previous hop's layer is not a fallback at all - it would
         # meet the same refusal one hop later - so it is collapsed here and
         # named in `skipped` for the trail.
-        chain, skipped = collapse_same_layer(skip_benched(self.chain_for(name, default)))
+        configured = self.chain_for(name, default)
+        live = skip_benched(configured)
+        chain, skipped = collapse_same_layer(live)
+        # A bench is a last resort, not an erasure. When the bench is what took
+        # the chain down to a single hop, the walk has nowhere to go after the
+        # first refusal and ends with a healthy provider still configured behind
+        # it - the live case was hop 1 refusing on the Claude layer while the
+        # DeepSeek Go hop never launched. So the benched hops go back, in their
+        # configured order, and the walk may still reach them. They are recorded
+        # in `skipped` with `HOP_REASON_BENCHED`, so the trail says the chain was
+        # short because of a bench rather than because the operator wrote it short.
+        if len(live) < 2 and len(configured) > 1:
+            kept = {canonical_model(model) for model in chain}
+            restored = tuple(model for model in configured if canonical_model(model) not in kept)
+            chain = chain + restored
+            skipped = skipped + tuple((model, "", HOP_REASON_BENCHED) for model in restored)
         return FallbackState(
             chain=chain,
             skipped=skipped,

@@ -151,19 +151,28 @@ def test_a_bounded_bench_never_shortens_a_stated_reset():
     assert layer_benched("claude-sonnet-5", now=now + BOUNDED_BENCH_SECONDS + 1)
 
 
-def test_a_rate_limit_that_names_its_reset_benches_the_layer():
-    # A drained window arriving tagged as a rate limit is still a drained
-    # window: the reset it names is what makes it one. That reset is a clock
-    # time ("resets 10:30am (UTC)"), and reset_at only reads it when it lands
-    # within MAX_BENCH_SECONDS, so the clock is frozen inside that window:
-    # read off the wall clock this passed only between 04:30 and 10:30 UTC.
-    # A bare rate limit is not a drained seat, so there is no bounded bench
-    # to fall back on here - the stated reset is the whole assertion.
+def test_a_rate_limit_that_names_its_reset_never_benches_the_layer():
+    # LiteLLM puts a retry window on its 429 bodies ("resets 10:30am (UTC)"),
+    # so a reset in the text is not evidence of a drained account: one 429
+    # during a burst is one alias meeting one burst. Reading that time as a
+    # bench took the whole provider out of every walk built afterwards - the
+    # live over-reach this pins.
     now = 1_791_961_200.0  # 2026-10-14 07:00:00 UTC, 3.5h before the reset
     FallbackState(chain=CHAIN).record_failure(
         "claude-haiku-4-5", reason=HOP_REASON_RATE_LIMIT, message=CLAUDE_REFUSAL, now=now
     )
-    assert layer_benched("litellm/claude-sonnet-5", now=now)
+    assert not layer_benched("litellm/claude-sonnet-5", now=now)
+
+
+def test_a_429_naming_a_reset_leaves_the_sibling_alias_in_the_next_walk():
+    # The walk after a 429 must still be able to reach the sibling on the same
+    # layer: the burst that refused `sonnet` says nothing about `haiku`, and
+    # deleting it here is how one 429 emptied the Claude layer for every later
+    # dispatch.
+    FallbackState(chain=CHAIN).record_failure(
+        "claude-sonnet-5", reason=HOP_REASON_RATE_LIMIT, message=CLAUDE_REFUSAL, now=1_791_961_200.0
+    )
+    assert skip_benched(CHAIN, now=1_791_961_200.0) == CHAIN
 
 
 def test_a_bare_rate_limit_benches_only_the_one_model():
