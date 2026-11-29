@@ -1,4 +1,0 @@
-tag.prefix: v
-# Stay in 0.x: a breaking commit bumps the minor, so reaching 1.0.0 is a
-# deliberate hand decision rather than a side effect of one commit.
-v0: true
