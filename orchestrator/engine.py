@@ -10,6 +10,7 @@ from collections.abc import Callable
 from typing import Any
 
 from orchestrator import host_bridge, live_transcript, session
+from orchestrator.admission import DEFAULT_ADMISSION_CAP, AdmissionGate
 from orchestrator.artifact_verify import COULD_NOT_CHECK, default_verifier, verification_for
 from orchestrator.boundary import claim_boundary
 from orchestrator.chains import (
@@ -305,6 +306,28 @@ class OmoEngine:
         # lazily so production wires it to this engine's own dispatch/reverify
         # without a test ever having to construct one of its own.
         self._retry_coordinator: RetryCoordinator | None = None
+        # Bounds how many child calls are actually in flight (see
+        # orchestrator.admission), built lazily from the plugin settings on the
+        # first call. Per engine, like the retry coordinator, so a fresh engine
+        # starts with no admission held.
+        self._admission: AdmissionGate | None = None
+        # The sessions that have already spent their one automatic diagnostic
+        # (see `_claim_diagnostic_slot`), and the lock that makes the claim atomic
+        # when two workers finish at once.
+        self._self_patch_sessions: set[str] = set()
+        self._self_patch_lock = threading.Lock()
+
+    def _admission_gate(self) -> AdmissionGate:
+        """The in-flight cap for child calls, read from settings once per engine."""
+        if self._admission is None:
+            self._admission = AdmissionGate.from_config(
+                {
+                    "admission_cap": self._config("admission_cap", DEFAULT_ADMISSION_CAP),
+                    "admission_per_provider": self._config("admission_per_provider", None),
+                    "admission_per_model": self._config("admission_per_model", None),
+                }
+            )
+        return self._admission
 
     def _verifier(self) -> Any:
         if self.artifact_verifier is None:
@@ -1337,6 +1360,12 @@ class OmoEngine:
             worker.status = RUNNING
             self._progress("worker_running", self._worker_event(run, worker))
             error = ""
+            # Admission control (SL-9): the slot is held from launch until the
+            # child's result is in hand, so a burst queues here instead of at the
+            # provider. The model is pinned before `request` can be rewritten by a
+            # stall resume, so the release always matches the acquisition.
+            admitted = request.model or ""
+            self._admission_gate().enter(admitted)
             try:
                 handle = service.launch(request)
                 worker.handle = handle
@@ -1410,6 +1439,11 @@ class OmoEngine:
                     continue
             except Exception as exc:
                 error = str(exc)
+            finally:
+                # Every path out of the call — success, failure, cancel, a stall
+                # retry's `continue` — frees the slot, so a queued worker is never
+                # left behind by a hop that ended early.
+                self._admission_gate().leave(admitted)
 
             # A child that fails inside itself returns a result rather than raising,
             # so a provider error (402 credits, 429, 5xx) must walk the chain here
@@ -1762,6 +1796,34 @@ class OmoEngine:
         except Exception:
             return
 
+    def _provider_exhausted(self, worker: Worker) -> bool:
+        """Whether the providers refused this turn, rather than it being a defect.
+
+        Uses the same classification `_result_failed` already trusts, and checks
+        the same places the outage can hide: `error`, the stored crash reason, and
+        the child's summary (the harness closes an unserved turn as SUCCEEDED with
+        the outage only in its summary, so the status alone proves nothing).
+        """
+        crash = worker.crash_reason if isinstance(worker.crash_reason, dict) else {}
+        summary = _result_field(worker.result, "summary")
+        texts = (worker.error or "", crash.get("reason") or "", summary or "")
+        return any(provider_exhausted(text) for text in texts if text)
+
+    def _claim_diagnostic_slot(self, worker: Worker) -> bool:
+        """Take this session's one automatic diagnostic, or report it is taken.
+
+        The origin guard stops a diagnostic's own follow-up; this is the second
+        lock behind it, per session rather than per run, so a broken session
+        cannot breed a chain of diagnostics from different parents either.
+        """
+        run = self.runs.get(worker.run_id)
+        key = (getattr(run, "session_id", "") or "") if run is not None else ""
+        with self._self_patch_lock:
+            if key in self._self_patch_sessions:
+                return False
+            self._self_patch_sessions.add(key)
+            return True
+
     def _maybe_dispatch_self_patch(self, worker: Worker) -> None:
         """Auto-dispatch a diagnostic follow-up for a FAILED/INTERRUPTED worker.
 
@@ -1770,6 +1832,14 @@ class OmoEngine:
         time, see ``dispatch()``) never gets a second one built for it, no
         matter what its own crash_reason says. Everything else -- the feature
         flag, the terminal-state/crash_reason gate -- is secondary to that.
+
+        A turn the providers could not serve is not a plugin defect and does not
+        get a diagnostic either. The follow-up inherits the same dead tier, fails
+        the same way, and spawns another diagnostic: live, `omo_b4f997d8` ended
+        `omo_3366dbaf` and `omo_91350ad1` ended `omo_ecb46c00`, every one of them
+        a "Diagnostic follow-up" that FAILED with the same no-reply text. That is
+        routing news, not evidence worth investigating, and it burned the whole
+        tier twice over.
 
         ``build_self_patch_task`` already returns ``None`` for WITHHELD (or any
         non-FAILED/INTERRUPTED state); this only adds the dispatch side effect
@@ -1781,6 +1851,8 @@ class OmoEngine:
             return
         if not bool(self._config("self_patch_enabled", True)):
             return
+        if self._provider_exhausted(worker):
+            return
         try:
             task = build_self_patch_task(
                 run_id=worker.run_id,
@@ -1789,6 +1861,8 @@ class OmoEngine:
                 crash_reason=worker.crash_reason,
             )
             if task is None:
+                return
+            if not self._claim_diagnostic_slot(worker):
                 return
             self.dispatch(
                 goal=task["goal"],

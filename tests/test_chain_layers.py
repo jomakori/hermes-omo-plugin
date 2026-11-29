@@ -16,6 +16,7 @@ from __future__ import annotations
 import dataclasses
 import pathlib
 import sys
+import time
 
 import pytest
 
@@ -24,6 +25,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from test_engine import FakeCtx, FakeHandle, request_factory  # noqa: E402
 
 from orchestrator.chains import (  # noqa: E402
+    HOP_REASON_BENCHED,
     HOP_REASON_PROVIDER_UNUSABLE,
     HOP_REASON_SAME_LAYER,
     HOP_REASON_SUCCESS,
@@ -31,6 +33,7 @@ from orchestrator.chains import (  # noqa: E402
     LAYER_DEEPSEEK_DIRECT,
     LAYER_OPENCODE_GO,
     ChainResolver,
+    bench_layer,
     clear_bench,
     layer_of,
 )
@@ -197,7 +200,7 @@ def test_same_layer_hops_collapse_and_are_named_in_the_trail():
     state = resolver.state_for("hephaestus", ())
 
     assert state.chain == ("claude-sonnet-5", "deepseek-v4-flash-direct")
-    assert state.skipped == (("claude-haiku-4-5", "claude-sonnet-5"),)
+    assert state.skipped == (("claude-haiku-4-5", "claude-sonnet-5", HOP_REASON_SAME_LAYER),)
     # Collapsed, not attempted: the budget only counts hops that were asked.
     assert state.attempt_count == 0
 
@@ -243,7 +246,7 @@ def test_the_first_hop_is_always_kept_even_when_the_chain_repeats_its_layer():
     state = resolver.state_for("hephaestus", ())
 
     assert state.chain == ("claude-sonnet-5",)
-    assert state.skipped == (("claude-haiku-4-5", "claude-sonnet-5"),)
+    assert state.skipped == (("claude-haiku-4-5", "claude-sonnet-5", HOP_REASON_SAME_LAYER),)
 
 
 def test_the_configured_order_is_preserved_around_a_collapsed_hop():
@@ -253,7 +256,7 @@ def test_the_configured_order_is_preserved_around_a_collapsed_hop():
 
     # `deepseek-*` twice is not a collapsed pair: Go and direct are two lanes.
     assert state.chain == ("deepseek-v4-flash-direct", "claude-sonnet-5", "deepseek-v4-flash-go")
-    assert state.skipped == (("claude-haiku-4-5", "claude-sonnet-5"),)
+    assert state.skipped == (("claude-haiku-4-5", "claude-sonnet-5", HOP_REASON_SAME_LAYER),)
 
 
 # d. the table is closed: an unknown alias is its own layer.
@@ -292,4 +295,39 @@ def test_an_unknown_alias_is_attempted_like_any_other_hop():
 
     assert lifecycle.launched == chain
     assert out["status"] == "succeeded"
+    assert _reasons(out["hop_history"]) == [HOP_REASON_PROVIDER_UNUSABLE, HOP_REASON_SUCCESS]
+
+
+# e. a bench thins the walk; it must never leave it with one hop.
+
+
+def test_benched_hops_come_back_when_trimming_would_leave_one_hop():
+    # The live shape: the Claude layer refused while Go and Direct were still
+    # benched from an earlier burst. Trimming then left a single hop, so the
+    # first refusal ended the run with a healthy provider configured right
+    # behind it - `hop_history` held one entry and the Go hop never launched. A
+    # bench is a last resort, not an erasure: the benched hops come back, in
+    # their configured order, and the walk still has somewhere to go.
+    chain = ["claude-sonnet-5", "deepseek-v4-flash-go", "deepseek-v4-flash-direct"]
+    bench_layer(LAYER_OPENCODE_GO, time.time() + 3600)
+    bench_layer(LAYER_DEEPSEEK_DIRECT, time.time() + 3600)
+
+    state = ChainResolver({"chains": {"hephaestus": chain}}).state_for("hephaestus", ())
+
+    assert state.chain == tuple(chain)
+    # The configured chain was longer than the one on the wire, and the reason is
+    # recorded: these hops were benched, then put back because a bench must never
+    # leave the walk with a single hop.
+    assert state.skipped == (
+        ("deepseek-v4-flash-go", "", HOP_REASON_BENCHED),
+        ("deepseek-v4-flash-direct", "", HOP_REASON_BENCHED),
+    )
+
+    lifecycle, engine = make_engine({"claude-sonnet-5": "noreply"}, {"chains": {"hephaestus": chain}})
+
+    out = engine.dispatch(goal="build the thing", target="hephaestus")
+
+    assert lifecycle.launched == ["claude-sonnet-5", "deepseek-v4-flash-go"]
+    assert out["status"] == "succeeded"
+    assert out["model"] == "deepseek-v4-flash-go"
     assert _reasons(out["hop_history"]) == [HOP_REASON_PROVIDER_UNUSABLE, HOP_REASON_SUCCESS]

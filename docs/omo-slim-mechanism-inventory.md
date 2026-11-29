@@ -36,3 +36,13 @@ and is reported as such rather than forced.
 - **Unresolved: 4 / 12** (rows 6, 7, 8, 12 — mechanisms with no citable symbol in this repo; absence confirmed by repo-wide negative search, but no path:line exists to pin)
 - Pinned SHA: `b40421a310c3fcb6392cd717eb43648e6efc6507` (branch `feat/sl1-mechanism-inventory`, forked from `main`)
 - No plugin runtime code was modified to produce this inventory; all citations are read-only references into the existing tree.
+
+## Post-inventory change (not part of the pinned snapshot)
+
+Row 4 is the one row that has since moved. At the SHA above, `dispatch` had no
+tier/queue gate in front of it. It does now: `orchestrator/admission.py` bounds
+how many child calls are actually in flight (per model, per provider, and a
+default of 2), and `OmoEngine._run_sync` holds a slot from `launch` until the
+child's result is in hand, so a burst waits at the gate instead of at the
+provider. The rows above stay as they were verified — this note is additive, and
+the pinned-SHA claim is about the snapshot, not about today's tree.
