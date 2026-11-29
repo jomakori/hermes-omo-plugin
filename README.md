@@ -197,3 +197,13 @@ The agent roster, personas and categories originate in [oh-my-openagent](https:/
 [MIT](LICENSE) for everything this repository originates. The persona prompts under `agents/` are derived from oh-my-openagent and stay under its licence — see [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
 
 The plugin version lives in `plugin.yaml`.
+
+## Versioning
+
+Releases are semantic and derived from commit messages, so nothing is hand-tagged:
+
+- `fix:` bumps patch, `feat:` bumps minor, `!` or a `BREAKING CHANGE:` footer bumps major — minor while the plugin is still `0.x`
+- After CI goes green on `main`, `.github/workflows/release.yml` computes the next version with [svu](https://github.com/caarlos0/svu), writes it into `plugin.yaml` and `pyproject.toml`, tags `vX.Y.Z`, and publishes a GitHub Release with GitHub-generated notes
+- Preview the next version locally with `svu next`
+- The tag is the traceability anchor. `hermes plugins install` tracks `main`, so the version a running plugin reports is the one in `plugin.yaml` — a match with the newest tag means that pod is on a released commit
+
