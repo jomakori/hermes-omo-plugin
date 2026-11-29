@@ -1,0 +1,101 @@
+name: Release
+
+# Releases follow CI, never a raw push: the tag lands only on a commit whose
+# full CI run is green, which is also the commit the tag is created on.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: omo-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Tag and publish the next semver
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the CI-verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Install svu (pinned)
+        env:
+          SVU_VERSION: 3.4.4
+        run: |
+          set -euo pipefail
+          base="https://github.com/caarlos0/svu/releases/download/v${SVU_VERSION}"
+          archive="svu_${SVU_VERSION}_linux_amd64.tar.gz"
+          workdir="$(mktemp -d)"
+          curl -fsSL -o "${workdir}/${archive}" "${base}/${archive}"
+          curl -fsSL -o "${workdir}/checksums.txt" "${base}/checksums.txt"
+          grep " ${archive}\$" "${workdir}/checksums.txt" | (cd "${workdir}" && sha256sum -c -)
+          mkdir -p "${HOME}/.local/bin"
+          tar -xzf "${workdir}/${archive}" -C "${HOME}/.local/bin" svu
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.local/bin/svu" --version
+
+      - name: Compute the next version
+        id: version
+        run: |
+          set -euo pipefail
+          current="$(svu current)"
+          if [ "${current}" = "v0.0.0" ]; then
+            # Without a baseline tag svu has nothing to bump from and reports
+            # v0.0.0 as the next version too — a silent no-op forever.
+            shipped="$(sed -n 's/^version:[[:space:]]*//p' plugin.yaml)"
+            echo "::error title=No baseline tag::no release tag exists. Tag the shipped version once: git tag -a v${shipped} -m v${shipped} && git push origin v${shipped}"
+            exit 1
+          fi
+          next="$(svu next)"
+          echo "current=${current}" >> "${GITHUB_OUTPUT}"
+          echo "next=${next}" >> "${GITHUB_OUTPUT}"
+          if [ "${next}" = "${current}" ]; then
+            echo "releasable=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice title=No release::no commit since ${current} warrants a version bump"
+          else
+            echo "releasable=true" >> "${GITHUB_OUTPUT}"
+            echo "::notice title=Release ${next}::${current} -> ${next}"
+          fi
+
+      - name: Write the version into both manifests
+        if: steps.version.outputs.releasable == 'true'
+        env:
+          NEXT: ${{ steps.version.outputs.next }}
+        run: python3 .github/scripts/version_files.py bump "${NEXT#v}"
+
+      - name: Commit the bump and push the tag
+        if: steps.version.outputs.releasable == 'true'
+        env:
+          NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          set -euo pipefail
+          git config user.name "omo-release-bot"
+          git config user.email "omo-release-bot@users.noreply.github.com"
+          git add plugin.yaml pyproject.toml
+          git commit -m "chore(release): ${NEXT} [skip ci]"
+          git tag -a "${NEXT}" -m "${NEXT}"
+          git push origin "HEAD:main"
+          git push origin "${NEXT}"
+
+      - name: Publish the GitHub release
+        if: steps.version.outputs.releasable == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          set -euo pipefail
+          gh release create "${NEXT}" --title "${NEXT}" --generate-notes
+          gh release view "${NEXT}" --json tagName,url --jq '"published \(.tagName): \(.url)"'

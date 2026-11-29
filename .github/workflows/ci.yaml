@@ -30,6 +30,13 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
 
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fail when plugin.yaml and pyproject.toml disagree
+        run: python3 .github/scripts/version_files.py check
+
   personas:
     runs-on: ubuntu-latest
     steps:
