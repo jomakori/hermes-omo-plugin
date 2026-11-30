@@ -107,3 +107,18 @@ def test_a_partly_benched_chain_is_not_probed():
 
     # One live rung already: the bench costs nothing and no provider is asked.
     assert calls == []
+
+
+def test_a_qualified_rung_is_probed_by_its_bare_alias():
+    """The gateway rejects `litellm/<alias>` with 400, so probing it must strip the prefix."""
+    qualified = [f"litellm/{model}" for model in CHAIN]
+    _bench_every_rung()
+    calls: list[str] = []
+    probe = _benched_probe(calls, {CHAIN[1]: ProbeResponse(status=200, message="ok")})
+
+    state = ChainResolver({"chains": {"hephaestus": qualified}}, probe=probe).policy("hephaestus", ())
+
+    # Every rung was asked by the alias the gateway knows, never the routing prefix.
+    assert calls == CHAIN
+    assert state.refused_probes == ()
+    assert not layer_benched(CHAIN[1])
