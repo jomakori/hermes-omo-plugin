@@ -43,6 +43,7 @@ __all__ = [
     "profiles_root",
     "read_activity",
     "session_at_launch",
+    "session_store",
     "store_candidates",
 ]
 
@@ -101,15 +102,17 @@ def _connect(path: Path) -> sqlite3.Connection:
 def store_candidates(agent: str, profiles_dir: Any = None, profile: Any = None) -> list[Path]:
     """Every store this agent's activity could live in, in resolution order.
 
-    Only two kinds of store ever qualify: the agent's own profile
-    (``<profiles_root>/<agent>/state.db``) and, when the run names one, that run's
-    profile (``<profiles_root>/<run profile>/state.db``). The shared
-    ``<hermes_home>/state.db`` is *not* a candidate: it is the gateway's own store,
-    holding every session on the host, not this worker's. A named OMO persona
-    (``tester``, ``sisyphus``) with no profile directory of its own therefore has
-    **no observable store at all** — liveness for it is unknown, not "silent", and
-    a caller must never read that as a stall (OKT-297: falling back to the shared
-    store pinned such a worker to an unrelated gateway session instead).
+    Three kinds of store qualify, most specific first: the agent's own profile
+    (``<profiles_root>/<agent>/state.db``), the run's profile when it names one,
+    and the gateway's own store (``<hermes_home>/state.db``). A worker spawned by
+    this gateway has **no profile session at all** — its child session is written
+    to the gateway store with ``source = 'subagent'`` — so leaving that store out
+    made every such worker look unbindable while its store still opened, which
+    killed live children at the hop deadline.
+
+    The gateway store is read under a stricter rule than the profile stores: only
+    sessions the host tagged ``subagent`` may be adopted there, so a chat session
+    of the operator's is never mistaken for a worker (OKT-297).
     """
     paths: list[Path] = []
     root = profiles_root(profiles_dir)
@@ -119,11 +122,20 @@ def store_candidates(agent: str, profiles_dir: Any = None, profile: Any = None) 
     run_profile = str(profile or "").strip()
     if run_profile and root is not None:
         paths.append(root / run_profile / "state.db")
+    shared = _shared_store()
+    if shared is not None:
+        paths.append(shared)
     ordered: list[Path] = []
     for path in paths:
         if path not in ordered:
             ordered.append(path)
     return ordered
+
+
+def _shared_store() -> Path | None:
+    """The gateway's own state store — where this host writes subagent sessions."""
+    home = _hermes_home()
+    return home / "state.db" if home is not None else None
 
 
 def activity_store(agent: str, profiles_dir: Any = None, profile: Any = None) -> Path | None:
@@ -149,30 +161,94 @@ def session_at_launch(agent: str, profiles_dir: Any = None, since: float = 0.0, 
 
     The spike (module docstring) proved the launch handle names no child session,
     so this is the mapping: captured once, at launch, and pinned on the worker.
+
+    In the gateway store only ``source = 'subagent'`` rows qualify — that store
+    also holds the operator's own chats, and adopting one of those would report a
+    stranger's tool call as this worker's activity. Profile stores keep the looser
+    rule (any session started at or after the launch), because they hold the
+    worker's own CLI/GUI sessions and nothing else.
     """
-    path = activity_store(agent, profiles_dir, profile)
-    if path is None:
-        return None
+    shared = _shared_store()
+    for path in store_candidates(agent, profiles_dir, profile):
+        if not _opens(path):
+            continue
+        try:
+            with contextlib.closing(_connect(path)) as conn:
+                opened = _newest_session(conn, since, only_subagents=path == shared)
+                if opened:
+                    return opened
+        except Exception:
+            continue
+    return None
+
+
+def _opens(path: Path) -> bool:
+    """Whether a store file exists and answers a trivial read."""
+    if not path.is_file():
+        return False
     try:
         with contextlib.closing(_connect(path)) as conn:
-            # ``sessions`` keys the session id as its primary column ``id``.
-            # Only sessions started at or after ``since`` belong to this worker; an
-            # older session is the profile's previous work, not a binding.
-            row = conn.execute(
-                "SELECT id FROM sessions WHERE id IS NOT NULL AND id != '' AND started_at >= ? "
-                "ORDER BY started_at DESC LIMIT 1",
-                (since,),
-            ).fetchone()
-            if row and row[0]:
-                return str(row[0])
-            # A profile with no ``sessions`` row (older store) still has messages.
-            row = conn.execute(
-                "SELECT session_id FROM messages WHERE timestamp >= ? ORDER BY timestamp DESC LIMIT 1",
-                (since,),
-            ).fetchone()
-            return str(row[0]) if row and row[0] else None
+            conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone()
+        return True
     except Exception:
+        return False
+
+
+def _newest_session(conn: sqlite3.Connection, since: float, *, only_subagents: bool) -> str | None:
+    """The newest session row at or after ``since``, subagent rows first."""
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(sessions)")}
+    has_source = "source" in columns
+    if only_subagents and not has_source:
+        # An untagged shared store cannot prove a row is a worker's session.
         return None
+    where = "id IS NOT NULL AND id != '' AND started_at >= ?"
+    if only_subagents and has_source:
+        where += " AND source = 'subagent'"
+    order = "(CASE WHEN source = 'subagent' THEN 0 ELSE 1 END), started_at DESC" if has_source else "started_at DESC"
+    row = conn.execute(f"SELECT id FROM sessions WHERE {where} ORDER BY {order} LIMIT 1", (since,)).fetchone()
+    if row and row[0]:
+        return str(row[0])
+    if only_subagents:
+        # A session the host has not tagged yet is not evidence of anything else.
+        return None
+    # A profile with no ``sessions`` row (older store) still has messages.
+    row = conn.execute(
+        "SELECT session_id FROM messages WHERE timestamp >= ? ORDER BY timestamp DESC LIMIT 1",
+        (since,),
+    ).fetchone()
+    return str(row[0]) if row and row[0] else None
+
+
+def session_store(agent: str, session: str, profiles_dir: Any = None, profile: Any = None) -> Path | None:
+    """The store that actually holds this session's rows, or None when none does.
+
+    Picking the first store that *opens* is not enough: an agent profile can carry
+    an old session while the worker's own child session lives in the gateway store,
+    and reading the wrong file reports "no activity" for a child that is working.
+    """
+    for path in store_candidates(agent, profiles_dir, profile):
+        if not _opens(path):
+            continue
+        try:
+            with contextlib.closing(_connect(path)) as conn:
+                row = conn.execute("SELECT 1 FROM messages WHERE session_id = ? LIMIT 1", (session,)).fetchone()
+                if row is None:
+                    continue
+                if path == _shared_store() and not _is_subagent(conn, session):
+                    continue
+                return path
+        except Exception:
+            continue
+    return None
+
+
+def _is_subagent(conn: sqlite3.Connection, session: str) -> bool:
+    """Whether the host tagged this session as a subagent child in the shared store."""
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(sessions)")}
+    if "source" not in columns:
+        return False
+    row = conn.execute("SELECT source FROM sessions WHERE id = ? LIMIT 1", (session,)).fetchone()
+    return bool(row and str(row[0]) == "subagent")
 
 
 def read_activity(agent: str, session_id: str, profiles_dir: Any = None, profile: Any = None) -> tuple[str, str] | None:
@@ -185,7 +261,7 @@ def read_activity(agent: str, session_id: str, profiles_dir: Any = None, profile
     session = str(session_id or "").strip()
     if not session:
         return None
-    path = activity_store(agent, profiles_dir, profile)
+    path = session_store(agent, session, profiles_dir, profile)
     if path is None:
         return None
     try:
@@ -224,7 +300,7 @@ def last_message_at(agent: str, session_id: str, profiles_dir: Any = None, profi
     session = str(session_id or "").strip()
     if not session:
         return None
-    path = activity_store(agent, profiles_dir, profile)
+    path = session_store(agent, session, profiles_dir, profile)
     if path is None:
         return None
     try:
@@ -250,7 +326,7 @@ def open_tool_call_at(agent: str, session_id: str, profiles_dir: Any = None, pro
     a long CI or test wait is silent in ``messages`` while it is in flight.
     """
     session = str(session_id or "").strip()
-    path = activity_store(agent, profiles_dir, profile) if session else None
+    path = session_store(agent, session, profiles_dir, profile) if session else None
     if path is None:
         return None
     try:
