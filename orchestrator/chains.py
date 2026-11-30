@@ -253,6 +253,9 @@ _RETRYABLE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# A hop that never answered: the model wedged before its first message, so it advances.
+_HOP_DEAD_PATTERN = re.compile(r"hop made no progress", re.IGNORECASE)
+
 # A window too small for the prompt: this rung cannot serve it, a larger one may.
 _OVERFLOW_PATTERN = re.compile(r"context_overflow|prompt too long", re.IGNORECASE)
 
@@ -275,6 +278,9 @@ _PROVIDER_UNUSABLE_PATTERN = re.compile(r"quota_exceeded", re.IGNORECASE)
 # nothing answered, so the walk must treat it as a provider failure and continue
 # to its next (credit-independent) model rather than accepting an empty turn.
 _NO_REPLY_PATTERN = re.compile(r"no reply|kept failing over", re.IGNORECASE)
+
+# Zero turns ran: the harness's lease notice closes as a *succeeded* child with no work.
+_TURN_NOT_STARTED_PATTERN = re.compile(r"your message was not processed", re.IGNORECASE)
 
 _VARIANT_SUFFIXES = ("-thinking", "-max", "-high", "-medium", "-low", "-xhigh")
 
@@ -315,6 +321,8 @@ def classify_failure_reason(*, status: int | None = None, error_type: str | None
         return HOP_REASON_PROVIDER_UNUSABLE
     if provider_exhausted(message):
         return HOP_REASON_PROVIDER_UNUSABLE
+    if _HOP_DEAD_PATTERN.search(message or ""):
+        return HOP_REASON_TRANSPORT
     if status == 402 or _BILLING_PATTERN.search(message or ""):
         return HOP_REASON_BILLING
     if status == 429:
@@ -345,6 +353,11 @@ def provider_exhausted(message: str | None) -> bool:
     return bool(_NO_REPLY_PATTERN.search(message or ""))
 
 
+def turn_not_started(message: str | None) -> bool:
+    """True when the harness says the turn never began, so nothing was done."""
+    return bool(_TURN_NOT_STARTED_PATTERN.search(message or ""))
+
+
 def canonical_model(model: str) -> str:
     base = model.rsplit("/", 1)[-1]
     for suffix in _VARIANT_SUFFIXES:
@@ -368,6 +381,8 @@ def is_retryable(
     if status is not None and status in codes:
         return True
     if provider_exhausted(message):
+        return True
+    if _HOP_DEAD_PATTERN.search(message or ""):
         return True
     return bool(_RETRYABLE_PATTERN.search(message or ""))
 

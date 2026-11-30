@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import os
 import re
 import threading
@@ -21,6 +22,7 @@ from orchestrator.chains import (
     provider_exhausted,
     render_hop_trail,
     status_from_message,
+    turn_not_started,
 )
 from orchestrator.crash_reason import crash_reason_for
 from orchestrator.guards import GuardError, check_delegation
@@ -293,6 +295,9 @@ class OmoEngine:
         # session-scoped FallbackState that every dispatch rebuilds from scratch.
         self._stage_failures: dict[tuple[str, str], int] = {}
         self._stage_lock = threading.Lock()
+        # The daemon loop that owns this engine's background walks (see _spawn).
+        self._spawn_loop: asyncio.AbstractEventLoop | None = None
+        self._spawn_lock = threading.Lock()
         # The provider-health cache (orchestrator.health_probe.HealthProbeCache),
         # attached by the plugin entry point. Optional: with none attached, Jev
         # candidate selection treats every agent/category as available (unprobed
@@ -1632,14 +1637,19 @@ class OmoEngine:
         # A returned result is not automatically a success: the child's terminal
         # state can be FAILED (e.g. the provider rejected the model) while the
         # handle-side status still reads succeeded. Trust the child's own state.
-        state = getattr(result, "terminal_state", None)
-        if state is not None and "FAILED" in str(getattr(state, "name", state)).upper():
+        state = _result_field(result, "terminal_state")
+        name = str(getattr(state, "name", state) or "").upper()
+        if "FAILED" in name or "INTERRUPTED" in name or "CANCELLED" in name:
+            # Work that was cut off or never started did not happen: the hop fails.
             return True
+        summary = str(_result_field(result, "summary") or "")
         # A turn the harness could not serve closes as *succeeded* with the failure
         # only in its summary ("No reply: every provider in the fallback chain kept
         # failing over"). Read as a success it ends the walk where the outage is and
         # leaves the chain inert, so the hop must advance to its next model instead.
-        return provider_exhausted(str(getattr(result, "summary", "") or ""))
+        if provider_exhausted(summary):
+            return True
+        return turn_not_started(summary)
 
     def _no_output_failure(self, worker: Worker) -> str:
         """The reason a clean-but-empty result is not a success, or "" when it reported.
@@ -1687,6 +1697,7 @@ class OmoEngine:
         """
         total = self._timeout_seconds()
         stall = self._stall_seconds()
+        hop = self._hop_seconds()
         slice_seconds = self._slice_seconds()
         started = time.time()
         deadline = started + total
@@ -1709,6 +1720,9 @@ class OmoEngine:
                 worker.last_activity_at = activity
                 self._emit_activity_transcript(worker, self._config("activity_profiles_dir", None))
             idle = max(0.0, time.time() - last_activity)
+            if not saw_activity and hop > 0 and time.time() - started >= hop:
+                # Zero signal ever read from this hop: waiting longer only extends the hang.
+                return None, f"hop made no progress in {hop:g}s (hop_timeout_seconds={hop:g})"
             if saw_activity and stall > 0 and idle >= stall:
                 return None, (f"watchdog stopped it: no activity for {int(idle)}s (worker_stall_seconds={int(stall)})")
             now = time.time()
@@ -1765,6 +1779,10 @@ class OmoEngine:
         thirty-minute hard timeout it used to burn.
         """
         return float(self._config("worker_stall_seconds", 360))
+
+    def _hop_seconds(self) -> float:
+        """How long a hop may run with nothing readable back before it counts as dead."""
+        return float(self._config("hop_timeout_seconds", 300))
 
     def _slice_seconds(self) -> float:
         """How often the watchdog looks at a running child."""
@@ -2158,12 +2176,33 @@ class OmoEngine:
     def _key(self) -> str:
         return "omo"
 
+    def _background_loop(self) -> asyncio.AbstractEventLoop:
+        """The engine's own loop, so a walk can outlive the call that started it."""
+        loop = self._spawn_loop
+        if loop is not None and loop.is_running():
+            return loop
+        with self._spawn_lock:
+            if self._spawn_loop is None or not self._spawn_loop.is_running():
+                self._spawn_loop = asyncio.new_event_loop()
+                threading.Thread(
+                    target=self._spawn_loop.run_forever,
+                    name="omo-background",
+                    daemon=True,
+                ).start()
+            return self._spawn_loop
+
     def _spawn(self, coro: Any) -> None:
         spawn = getattr(self._ctx, "spawn_task", None)
         if spawn is not None:
             spawn(coro)
-        else:
-            asyncio.ensure_future(coro)
+            return
+        # Hermes closes the tool handler's loop on return, so this walk must own its own.
+        context = contextvars.copy_context()
+
+        def start() -> None:
+            context.run(asyncio.ensure_future, coro)
+
+        self._background_loop().call_soon_threadsafe(start)
 
     def status(self, run_id: str | None = None, all_sessions: bool = False) -> dict[str, Any]:
         """Runs, scoped to the calling session unless `all_sessions` is set.
