@@ -301,6 +301,17 @@ def refusal_message(probes: Sequence[RungProbe]) -> str:
     return f"PROVIDER_UNUSABLE: every rung is benched and none answered a health probe ({listed})"
 
 
+def hop_timeout_message(models: Sequence[str], seconds: float) -> str:
+    """One failure line naming every rung that hung at its no-progress deadline.
+
+    A chain where each rung accepts the request and then streams nothing must
+    close on a message that accounts for all of them; the last rung's own text
+    would leave a reader unable to tell how far the walk got.
+    """
+    listed = "; ".join(f"{model or '(unnamed)'} (no stream within {seconds:g}s)" for model in models)
+    return f"HOP_TIMEOUT: hop made no progress on any rung ({listed})"
+
+
 _RETRYABLE_PATTERN = re.compile(
     r"rate.?limit|quota|overloaded|too many requests|temporarily unavailable|"
     r"service unavailable|bad gateway|gateway timeout|session limit|usage_limited|hit your limit",
@@ -405,6 +416,16 @@ def client_disconnected(message: str | None) -> bool:
 def provider_exhausted(message: str | None) -> bool:
     """True when the failure says no provider behind the hop had an answer left."""
     return bool(_NO_REPLY_PATTERN.search(message or ""))
+
+
+def hop_dead(message: str | None) -> bool:
+    """True when the failure says the hop never answered at all.
+
+    A rung that accepted the request and streamed nothing is dead on that
+    model: the walk records it and moves on instead of resuming it, because a
+    resume asks the same wedged rung for the same first byte again.
+    """
+    return bool(_HOP_DEAD_PATTERN.search(message or ""))
 
 
 def turn_not_started(message: str | None) -> bool:

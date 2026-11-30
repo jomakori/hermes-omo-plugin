@@ -15,10 +15,15 @@ from orchestrator.admission import DEFAULT_ADMISSION_CAP, AdmissionGate
 from orchestrator.artifact_verify import COULD_NOT_CHECK, default_verifier, verification_for
 from orchestrator.boundary import claim_boundary
 from orchestrator.chains import (
+    BOUNDED_BENCH_SECONDS,
     HOP_REASON_PROVIDER_UNUSABLE,
     HOP_REASON_UNVERIFIABLE,
+    bench_layer,
     classify_failure_reason,
     client_disconnected,
+    hop_dead,
+    hop_timeout_message,
+    layer_of,
     provider_exhausted,
     refusal_message,
     render_hop_trail,
@@ -1351,6 +1356,7 @@ class OmoEngine:
         last_error = ""
         last_reason = ""
         stall_retried = False
+        dead_hops: list[str] = []
         if state.refused_probes:
             # Every rung was benched and none answered the one re-probe pass: the
             # bench still tells the truth, so refuse here instead of paying for
@@ -1449,9 +1455,10 @@ class OmoEngine:
                 error = self._result_error(result)
             except WatchdogStop as exc:
                 error = str(exc)
-                if not stall_retried and not worker.cancel_requested:
+                if not stall_retried and not worker.cancel_requested and not hop_dead(error):
                     # One resume on the same model before the hop fails: the brief says
                     # where the child stopped, so the retry does not start from zero.
+                    # A hop that never streamed has no such place, so it is not resumed.
                     stall_retried = True
                     request = self._resume_request(request)
                     continue
@@ -1476,6 +1483,11 @@ class OmoEngine:
                 break
             reason = classify_failure_reason(status=status_from_message(error), message=error)
             last_reason = reason
+            if hop_dead(error):
+                # The rung accepted the request and never streamed: hold its layer
+                # out of the next walk for a bounded window, then move on.
+                dead_hops.append(request.model or "")
+                bench_layer(layer_of(request.model or ""), time.time() + BOUNDED_BENCH_SECONDS)
             if not state.retryable(status=status_from_message(error), message=error):
                 state.record_failure(request.model or "", reason=reason, message=error)
                 break
@@ -1493,6 +1505,10 @@ class OmoEngine:
             worker.error = last_error or "cancelled"
         else:
             worker.status = FAILED
+            # Every hop that was tried hung, so the row says that once for the whole
+            # walk rather than leaving the last rung's text to stand for all of them.
+            if dead_hops and len(dead_hops) == len(state.hop_history):
+                last_error = hop_timeout_message(dead_hops, self._hop_seconds())
             worker.error = last_error
             if last_reason != HOP_REASON_PROVIDER_UNUSABLE:
                 # A walk that ends on a drained-quota hop (GitHub Copilot's 402
@@ -1735,7 +1751,9 @@ class OmoEngine:
             idle = max(0.0, time.time() - last_activity)
             if not saw_activity and hop > 0 and time.time() - started >= hop:
                 # Zero signal ever read from this hop: waiting longer only extends the hang.
-                return None, f"hop made no progress in {hop:g}s (hop_timeout_seconds={hop:g})"
+                elapsed = time.time() - started
+                model = worker.model or "the model"
+                return None, f"hop made no progress in {elapsed:.1f}s on {model} (hop_timeout_seconds={hop:g})"
             if saw_activity and stall > 0 and idle >= stall:
                 return None, (f"watchdog stopped it: no activity for {int(idle)}s (worker_stall_seconds={int(stall)})")
             now = time.time()
@@ -1794,8 +1812,14 @@ class OmoEngine:
         return float(self._config("worker_stall_seconds", 360))
 
     def _hop_seconds(self) -> float:
-        """How long a hop may run with nothing readable back before it counts as dead."""
-        return float(self._config("hop_timeout_seconds", 300))
+        """How long a hop may run with nothing readable back before it counts as dead.
+
+        Time to first signal, not a budget for the whole run: a rung that accepts
+        the request and streams nothing is dead on that alias (a direct probe of
+        the same model answered in ~3s), and the walk must reach its next hop
+        rather than sit until `worker_timeout_seconds`. Default 120s.
+        """
+        return float(self._config("hop_timeout_seconds", 120))
 
     def _slice_seconds(self) -> float:
         """How often the watchdog looks at a running child."""

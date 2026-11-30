@@ -55,8 +55,8 @@ def test_a_silent_hop_times_out_and_the_chain_advances():
     assert "hop made no progress" in out["error"]
     # Bounded by the hop, not by the 30s hard timeout that used to absorb this.
     assert elapsed < 5, elapsed
-    # One resume on the first model, then the chain moved to its next hop.
-    assert len(lifecycle.launches) == 3
-    assert lifecycle.launches[0] == lifecycle.launches[1] != lifecycle.launches[2]
+    # One launch per rung: a hop that never streamed its first byte has no place
+    # to resume from, so the walk moves straight to the next hop.
+    assert lifecycle.launches == ["claude-sonnet-5", "deepseek-v4-flash"]
     assert [hop["reason"] for hop in out["hop_history"]] == ["transport", "transport"]
-    assert [hop["model"] for hop in out["hop_history"]] == [lifecycle.launches[0], lifecycle.launches[2]]
+    assert [hop["model"] for hop in out["hop_history"]] == lifecycle.launches

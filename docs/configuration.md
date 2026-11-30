@@ -33,6 +33,7 @@ Anything omitted falls back to the defaults below, which are the ones compiled i
 | `escalation_budget_chars` | `6000` | Goal plus task context the premium hop receives; `0` disables |
 | `worker_timeout_seconds` | `1800` | Hard bound on one child |
 | `worker_stall_seconds` | `360` | No new message for this long ⇒ stop the child; `0` disables |
+| `hop_timeout_seconds` | `120` | A hop that shows no sign of life this long is failed, its layer benched, and the chain moves on; `0` disables |
 | `admission_cap` | `2` | Child calls allowed in flight at once; queued workers wait instead of bursting the provider |
 | `admission_per_provider` | unset | Tier table narrowing `admission_cap` per layer (`{"opencode-go": 1}`) |
 | `admission_per_model` | unset | Tier table narrowing `admission_cap` per model (`{"deepseek-v4-flash-go": 1}`) |
