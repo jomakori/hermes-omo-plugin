@@ -31,6 +31,7 @@ on a dispatch's hot path unless something has already probed that model.
 from __future__ import annotations
 
 import json
+import os
 import time
 import urllib.error
 import urllib.request
@@ -64,6 +65,7 @@ __all__ = [
     "Verdict",
     "alive_candidates",
     "classify",
+    "gateway_probe_transport",
     "probe_once",
 ]
 
@@ -257,3 +259,19 @@ class LiteLLMProbeTransport:
             # any non-2xx status, so the quota/rate-limit signal must be read off
             # the exception rather than off a response that was never returned.
             return ProbeResponse(status=exc.code, message=_short(exc.read()))
+
+
+def gateway_probe_transport() -> LiteLLMProbeTransport | None:
+    """The LiteLLM gateway's probe transport from the environment, or None.
+
+    A bench that covers every rung is lifted only by asking the provider, and
+    the gateway is the one endpoint this deployment names in the environment
+    (`LITELLM_BASE_URL`, key in `LITELLM_API_KEY`, or the gateway's own
+    `LITELLM_MASTER_KEY` when the narrowed key is absent). No URL means no
+    probing, and benches stay expiry-driven exactly as before.
+    """
+    base_url = (os.environ.get("LITELLM_BASE_URL") or "").strip()
+    if not base_url:
+        return None
+    key = os.environ.get("LITELLM_API_KEY") or os.environ.get("LITELLM_MASTER_KEY") or ""
+    return LiteLLMProbeTransport(base_url, key)

@@ -6,6 +6,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from orchestrator.health_probe import ProbeTransport, probe_once
+
 RETRYABLE_STATUS: frozenset[int] = frozenset({400, 401, 403, 404, 408, 425, 429, 500, 502, 503, 504, 529})
 NON_RETRYABLE: frozenset[str] = frozenset({"abort"})
 HOP_REASON_TRANSPORT = "transport"
@@ -247,6 +249,58 @@ def clear_bench() -> None:
     _LAYER_BENCH.clear()
 
 
+@dataclass(frozen=True)
+class RungProbe:
+    """One benched rung's re-probe result, as a refusal report names it."""
+
+    model: str
+    status: int | None
+    detail: str
+    healthy: bool
+
+    def report(self) -> str:
+        """`model (HTTP 429)`, or the transport text when no status came back."""
+        if self.status is not None:
+            return f"{self.model} (HTTP {self.status})"
+        return f"{self.model} ({self.detail or 'no answer'})"
+
+
+def unbench_healthy(
+    chain: Sequence[str], probe: ProbeTransport, *, now: float | None = None
+) -> tuple[tuple[str, ...], tuple[RungProbe, ...]]:
+    """Ask each benched rung once and lift the bench on the ones that answer.
+
+    Expiry is the only thing that lifts a bench, so a chain whose every rung is
+    benched would refuse every dispatch until the clock caught up even when the
+    provider had already come back. One pass, each rung asked at most once.
+    """
+    probes: list[RungProbe] = []
+    healed: set[str] = set()
+    for model in tuple(chain):
+        if not layer_benched(model, now=now):
+            continue
+        verdict = probe_once(model, probe)
+        probes.append(
+            RungProbe(
+                model=model,
+                status=verdict.status,
+                detail=verdict.message or verdict.reason,
+                healthy=verdict.alive,
+            )
+        )
+        if verdict.alive:
+            healed.add(layer_of(model))
+    for layer in healed:
+        _LAYER_BENCH.pop(layer, None)
+    return skip_benched(chain, now=now), tuple(probes)
+
+
+def refusal_message(probes: Sequence[RungProbe]) -> str:
+    """The refusal text: every rung that was asked and what each one said."""
+    listed = "; ".join(probe.report() for probe in probes)
+    return f"PROVIDER_UNUSABLE: every rung is benched and none answered a health probe ({listed})"
+
+
 _RETRYABLE_PATTERN = re.compile(
     r"rate.?limit|quota|overloaded|too many requests|temporarily unavailable|"
     r"service unavailable|bad gateway|gateway timeout|session limit|usage_limited|hit your limit",
@@ -416,6 +470,10 @@ class FallbackState:
     # `current_index` and `attempt_count`; `trace` splices them into the trail
     # where the chain had them, with the reason they were left out.
     skipped: tuple[tuple[str, str, str], ...] = ()
+    # Set when every rung was benched and none answered the one re-probe pass:
+    # the walk is refused before a single hop is paid for, and the entries are
+    # the per-rung verdicts that refusal reports.
+    refused_probes: tuple[RungProbe, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.original and self.chain:
@@ -565,6 +623,10 @@ def render_hop_trail(hop_history: Sequence[Mapping[str, Any]]) -> str:
 @dataclass
 class ChainResolver:
     config: Mapping[str, Any] = field(default_factory=dict)
+    # Optional provider probe (orchestrator.health_probe.ProbeTransport), used
+    # only when every rung is benched: one pass decides whether the bench still
+    # tells the truth. None leaves benches purely expiry-driven.
+    probe: ProbeTransport | None = None
 
     def chain_for(self, name: str, default: Sequence[str]) -> tuple[str, ...]:
         override = (self.config.get("chains") or {}).get(name)
@@ -593,6 +655,15 @@ class ChainResolver:
         # meet the same refusal one hop later - so it is collapsed here and
         # named in `skipped` for the trail.
         configured = self.chain_for(name, default)
+        # Every rung benched: nothing in the walk could serve, so the bench is
+        # the only thing standing between this dispatch and a live provider.
+        # One probe pass decides whether it still tells the truth; if none
+        # answers, the walk is refused with each rung's verdict rather than
+        # paying for hops the probes just called dead.
+        if self.probe is not None and configured and all(layer_benched(model) for model in configured):
+            _, probes = unbench_healthy(configured, self.probe)
+            if not any(probe.healthy for probe in probes):
+                return FallbackState(chain=configured, refused_probes=probes)
         live = skip_benched(configured)
         chain, skipped = collapse_same_layer(live)
         # A bench is a last resort, not an erasure. When the bench is what took
