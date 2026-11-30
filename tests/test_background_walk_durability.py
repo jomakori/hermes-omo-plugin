@@ -102,6 +102,24 @@ def _wait_until_settled(engine, run_id, seconds=5.0):
     return status
 
 
+def _wait_for_kind(path, kind, seconds=5.0):
+    """Read the transcript until a row of ``kind`` lands.
+
+    Status flips before the walk flushes its terminal row, so a single read
+    straight after settle can miss it.
+    """
+    deadline = time.time() + seconds
+    rows = []
+    while True:
+        if path.exists():
+            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            if any(row["kind"] == kind for row in rows):
+                return rows
+        if time.time() >= deadline:
+            return rows
+        time.sleep(0.01)
+
+
 def test_a_background_walk_outlives_the_transient_tool_loop(live_dir):
     lifecycle = SlowLifecycle()
     engine = OmoEngine(CtxWithoutSpawn(lifecycle), lifecycle=lifecycle, request_factory=request_factory)
@@ -113,11 +131,7 @@ def test_a_background_walk_outlives_the_transient_tool_loop(live_dir):
     assert _wait_until_settled(engine, out["run_id"]) == "SUCCEEDED"
     assert lifecycle.launches == ["deepseek-v4-flash-direct"]
 
-    transcript = [
-        json.loads(line)
-        for line in (live_dir / f"{out['run_id']}.jsonl").read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    transcript = _wait_for_kind(live_dir / f"{out['run_id']}.jsonl", "result", seconds=5.0)
     kinds = [line["kind"] for line in transcript]
     assert "launch" in kinds, transcript
     # Past the launch rows: the walk ran a turn and wrote its own terminal row.
