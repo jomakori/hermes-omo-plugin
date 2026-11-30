@@ -14,6 +14,7 @@ from omo_tools.omo_tool import OMO_SCHEMA, make_omo_handler, render  # noqa: E40
 from orchestrator.chains import ChainResolver  # noqa: E402
 from orchestrator.engine import OmoEngine  # noqa: E402
 from orchestrator.guards import GuardError, check_delegation  # noqa: E402
+from orchestrator.health_probe import gateway_probe_transport  # noqa: E402
 from orchestrator.personas import AGENTS_DIR  # noqa: E402
 from orchestrator.status_notifier import StatusNotifier  # noqa: E402
 from orchestrator.status_tracker import (  # noqa: E402
@@ -135,7 +136,7 @@ def _register_optional(ctx: Any, surface: str, *args: Any, **kwargs: Any) -> boo
 
 def register(ctx: Any) -> None:
     engine = OmoEngine(ctx, store=_store(ctx))
-    engine.chains = ChainResolver(_settings(ctx))
+    engine.chains = ChainResolver(_settings(ctx), probe=gateway_probe_transport())
 
     # The live status message: one Discord message per run, edited in place as the
     # run moves. Built before the tools so the very first transition is captured.

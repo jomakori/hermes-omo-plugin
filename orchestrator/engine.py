@@ -20,6 +20,7 @@ from orchestrator.chains import (
     classify_failure_reason,
     client_disconnected,
     provider_exhausted,
+    refusal_message,
     render_hop_trail,
     status_from_message,
     turn_not_started,
@@ -1350,6 +1351,18 @@ class OmoEngine:
         last_error = ""
         last_reason = ""
         stall_retried = False
+        if state.refused_probes:
+            # Every rung was benched and none answered the one re-probe pass: the
+            # bench still tells the truth, so refuse here instead of paying for
+            # hops the probes just called dead. No stage failure is recorded —
+            # provider unusable never counts against the stage's budget.
+            worker.status = FAILED
+            worker.error = refusal_message(state.refused_probes)
+            worker.hop_history = [{"model": state.refused_probes[-1].model, "reason": HOP_REASON_PROVIDER_UNUSABLE}]
+            worker.crash_reason = crash_reason_for(worker.error)
+            worker.finished_at = time.time()
+            self._progress("worker_failed", self._worker_event(run, worker))
+            return self._outcome(run, worker)
         if self._attempts_exhausted(worker):
             # This stage has already been paid for `max_attempts_per_agent` times and
             # failed every time: another walk would start at the primary and, on a
