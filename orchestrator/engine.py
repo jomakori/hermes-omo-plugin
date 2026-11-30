@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import logging
 import os
 import re
 import threading
@@ -54,6 +55,8 @@ from orchestrator.retry_policy import (
 )
 from orchestrator.self_patch import SELF_PATCH_ORIGIN, build_self_patch_task
 from roster import AGENTS, CATEGORIES, ROLE_ALIASES
+
+logger = logging.getLogger(__name__)
 
 # The last element of a chain is the premium, quota-bounded route, so the hop onto
 # it hands over a brief plus artifacts instead of re-sending the whole launch
@@ -1194,7 +1197,10 @@ class OmoEngine:
 
             worker.activity_session = (
                 worker_activity.session_at_launch(
-                    worker.agent_name, self._config("activity_profiles_dir", None), since=worker.started_at
+                    worker.agent_name,
+                    self._config("activity_profiles_dir", None),
+                    since=worker.started_at,
+                    profile=self._activity_profile(),
                 )
                 or ""
             )
@@ -1718,8 +1724,9 @@ class OmoEngine:
 
         A stall is only declared on evidence: the pinned session's newest message
         must have been readable and must have stopped advancing. No signal (no
-        session, unreadable store, a host that keeps no transcript) means no
-        judgement, and the hard timeout stays the only bound.
+        session, an unreadable store, a host that keeps no transcript) means no
+        judgement, and the hard timeout stays the only bound. The per-hop deadline
+        follows the same rule: silence counts only once a store has opened.
 
         Returns ``(result, "")`` when the child finished, or ``(None, reason)``
         when it was stopped — the caller cancels and fails the hop.
@@ -1734,6 +1741,7 @@ class OmoEngine:
         last_activity = started
         last_beat = started
         saw_activity = False  # a stall is only real once evidence has been seen at all
+        store_readable = None  # unknown until the hop deadline needs a verdict
         while True:
             remaining = deadline - time.time()
             if remaining <= 0:
@@ -1750,10 +1758,13 @@ class OmoEngine:
                 self._emit_activity_transcript(worker, self._config("activity_profiles_dir", None))
             idle = max(0.0, time.time() - last_activity)
             if not saw_activity and hop > 0 and time.time() - started >= hop:
-                # Zero signal ever read from this hop: waiting longer only extends the hang.
-                elapsed = time.time() - started
-                model = worker.model or "the model"
-                return None, f"hop made no progress in {elapsed:.1f}s on {model} (hop_timeout_seconds={hop:g})"
+                if store_readable is None:
+                    store_readable = self._activity_store_readable(worker)
+                if store_readable:
+                    # A readable store that showed nothing is real evidence of a hang.
+                    elapsed = time.time() - started
+                    model = worker.model or "the model"
+                    return None, f"hop made no progress in {elapsed:.1f}s on {model} (hop_timeout_seconds={hop:g})"
             if saw_activity and stall > 0 and idle >= stall:
                 return None, (f"watchdog stopped it: no activity for {int(idle)}s (worker_stall_seconds={int(stall)})")
             now = time.time()
@@ -1783,14 +1794,48 @@ class OmoEngine:
             from orchestrator import worker_activity  # noqa: PLC0415 - optional
 
             profiles = self._config("activity_profiles_dir", None)
-            last = worker_activity.last_message_at(worker.agent_name, worker.activity_session, profiles)
-            opened = worker_activity.open_tool_call_at(worker.agent_name, worker.activity_session, profiles)
+            profile = self._activity_profile()
+            last = worker_activity.last_message_at(
+                worker.agent_name, worker.activity_session, profiles, profile
+            )
+            opened = worker_activity.open_tool_call_at(
+                worker.agent_name, worker.activity_session, profiles, profile
+            )
             if opened is not None:
                 alive_until = opened + worker_activity.TOOL_CALL_OPEN_TTL_SECONDS
                 last = alive_until if last is None else max(last, alive_until)
             return last
         except Exception:
             return None
+
+    def _activity_profile(self) -> str | None:
+        """The profile this run's workers write under, when one is recorded."""
+        value = str(self._config("activity_profile", "") or "").strip()
+        return value or None
+
+    def _activity_store_readable(self, worker: Worker) -> bool:
+        """Whether this worker's activity store opens at all.
+
+        False is *unknown*, not silence: a named OMO persona (``tester``,
+        ``sisyphus``) runs under the default profile and may have no store of its
+        own, so no observed activity proves nothing and must never fail the hop.
+        """
+        try:
+            from orchestrator import worker_activity  # noqa: PLC0415 - optional
+
+            profiles = self._config("activity_profiles_dir", None)
+            profile = self._activity_profile()
+            if worker_activity.activity_store(worker.agent_name, profiles, profile) is not None:
+                return True
+            tried = ", ".join(
+                str(path) for path in worker_activity.store_candidates(worker.agent_name, profiles, profile)
+            )
+            logger.debug(
+                "hop progress unknown for agent %s: no activity store opened (tried %s)", worker.agent_name, tried
+            )
+            return False
+        except Exception:
+            return False
 
     def _beat(self, run: Run, worker: Worker, elapsed: float, idle: float) -> None:
         """Announce a child that is still running, so a stall is visible while it happens."""

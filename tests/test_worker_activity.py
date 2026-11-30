@@ -11,9 +11,11 @@ import json
 import sqlite3
 
 from orchestrator.worker_activity import (
+    activity_store,
     make_activity_provider,
     read_activity,
     session_at_launch,
+    store_candidates,
 )
 
 
@@ -72,6 +74,30 @@ def test_read_activity_returns_none_for_an_unknown_session(tmp_path):
 def test_missing_profile_db_is_none(tmp_path):
     assert session_at_launch("ghost", tmp_path / "profiles") is None
     assert read_activity("ghost", "s1", tmp_path / "profiles") is None
+
+
+def test_a_live_host_store_never_stands_in_for_a_missing_profile(tmp_path, monkeypatch):
+    """OKT-297: ``<hermes_home>/state.db`` is the gateway's store, not the worker's.
+
+    A persona with no profile directory has no observable store, so every read is
+    None -- even while the shared host store is present and busy.
+    """
+    home = tmp_path / "home"
+    (home / "profiles").mkdir(parents=True)
+    conn = sqlite3.connect(home / "state.db")
+    conn.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+    conn.execute("CREATE TABLE messages (session_id TEXT, tool_name TEXT, tool_calls TEXT, timestamp REAL)")
+    conn.execute("INSERT INTO sessions VALUES ('gateway-session', 1.0)")
+    conn.execute("INSERT INTO messages VALUES ('gateway-session', 'read_file', NULL, 2.0)")
+    conn.commit()
+    conn.close()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("HERMES_PROFILES_DIR", raising=False)
+
+    assert store_candidates("ghost") == [home / "profiles" / "ghost" / "state.db"]
+    assert activity_store("ghost") is None
+    assert session_at_launch("ghost") is None
+    assert read_activity("ghost", "gateway-session") is None
 
 
 def test_make_provider_reads_the_db_and_formats_the_line(tmp_path):

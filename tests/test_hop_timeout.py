@@ -34,6 +34,9 @@ def _engine(config):
     engine = OmoEngine(ctx, lifecycle=lifecycle, request_factory=request_factory)
     engine.chains = ChainResolver(config)
     engine._activity_at = lambda worker: None
+    # A silence verdict needs a store that opened; this hop's store is readable
+    # and its pinned session wrote nothing (see test_hop_timeout_benching.py).
+    engine._activity_store_readable = lambda worker: True
     return lifecycle, engine
 
 
