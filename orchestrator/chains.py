@@ -279,10 +279,14 @@ def unbench_healthy(
     for model in tuple(chain):
         if not layer_benched(model, now=now):
             continue
-        verdict = probe_once(model, probe)
+        # The gateway knows the alias, not the roster's `litellm/` routing prefix:
+        # probing the qualified name earns a 400 "invalid model" and benches a
+        # healthy rung for good.
+        alias = bare_alias(model)
+        verdict = probe_once(alias, probe)
         probes.append(
             RungProbe(
-                model=model,
+                model=alias,
                 status=verdict.status,
                 detail=verdict.message or verdict.reason,
                 healthy=verdict.alive,
