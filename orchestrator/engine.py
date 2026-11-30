@@ -1810,24 +1810,29 @@ class OmoEngine:
         return value or None
 
     def _activity_store_readable(self, worker: Worker) -> bool:
-        """Whether this worker's activity store opens at all.
+        """Whether this worker's own session was pinned and can be read.
 
-        False is *unknown*, not silence: a named OMO persona (``tester``,
-        ``sisyphus``) runs under the default profile and may have no store of its
-        own, so no observed activity proves nothing and must never fail the hop.
+        False is *unknown*, not silence: a run whose launch never bound a child
+        session has no way to tell a working child from a wedged one, so nothing
+        observed here may fail the hop (the hard timeout still bounds it).
         """
+        if not worker.activity_session:
+            return False
         try:
             from orchestrator import worker_activity  # noqa: PLC0415 - optional
 
             profiles = self._config("activity_profiles_dir", None)
             profile = self._activity_profile()
-            if worker_activity.activity_store(worker.agent_name, profiles, profile) is not None:
+            if worker_activity.session_store(worker.agent_name, worker.activity_session, profiles, profile) is not None:
                 return True
             tried = ", ".join(
                 str(path) for path in worker_activity.store_candidates(worker.agent_name, profiles, profile)
             )
             logger.debug(
-                "hop progress unknown for agent %s: no activity store opened (tried %s)", worker.agent_name, tried
+                "hop progress unknown for agent %s: pinned session %s is in none of %s",
+                worker.agent_name,
+                worker.activity_session,
+                tried,
             )
             return False
         except Exception:

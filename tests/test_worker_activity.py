@@ -10,13 +10,21 @@ from __future__ import annotations
 import json
 import sqlite3
 
+import pytest
+
 from orchestrator.worker_activity import (
-    activity_store,
     make_activity_provider,
     read_activity,
     session_at_launch,
     store_candidates,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_home(tmp_path, monkeypatch):
+    """Keep the real host store out of every read: HERMES_HOME points at a throwaway dir."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HERMES_PROFILES_DIR", raising=False)
 
 
 def _profile(tmp_path, agent="hephaestus", *, sessions=(), messages=()):
@@ -77,10 +85,11 @@ def test_missing_profile_db_is_none(tmp_path):
 
 
 def test_a_live_host_store_never_stands_in_for_a_missing_profile(tmp_path, monkeypatch):
-    """OKT-297: ``<hermes_home>/state.db`` is the gateway's store, not the worker's.
+    """OKT-297: a chat session in the shared store is never adopted as a worker's.
 
-    A persona with no profile directory has no observable store, so every read is
-    None -- even while the shared host store is present and busy.
+    The gateway store holds the operator's own sessions, so a persona with no
+    profile directory still binds nothing — and an untagged store cannot prove a
+    row is a worker's either.
     """
     home = tmp_path / "home"
     (home / "profiles").mkdir(parents=True)
@@ -94,10 +103,56 @@ def test_a_live_host_store_never_stands_in_for_a_missing_profile(tmp_path, monke
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.delenv("HERMES_PROFILES_DIR", raising=False)
 
-    assert store_candidates("ghost") == [home / "profiles" / "ghost" / "state.db"]
-    assert activity_store("ghost") is None
+    assert store_candidates("ghost") == [home / "profiles" / "ghost" / "state.db", home / "state.db"]
     assert session_at_launch("ghost") is None
     assert read_activity("ghost", "gateway-session") is None
+
+
+def _tagged_home(tmp_path, monkeypatch, sessions):
+    """A gateway store with a ``source`` column and the given session rows."""
+    home = tmp_path / "home"
+    (home / "profiles").mkdir(parents=True)
+    conn = sqlite3.connect(home / "state.db")
+    conn.execute("CREATE TABLE sessions (id TEXT, started_at REAL, source TEXT)")
+    conn.execute("CREATE TABLE messages (session_id TEXT, tool_name TEXT, tool_calls TEXT, timestamp REAL)")
+    conn.executemany("INSERT INTO sessions VALUES (?, ?, ?)", sessions)
+    conn.commit()
+    conn.close()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("HERMES_PROFILES_DIR", raising=False)
+    return home
+
+
+def test_a_subagent_session_in_the_gateway_store_is_adopted(tmp_path, monkeypatch):
+    """A worker spawned by this gateway writes no profile session; its child session is tagged subagent."""
+    _tagged_home(
+        tmp_path,
+        monkeypatch,
+        [("child", 5.0, "subagent"), ("operator-chat", 9.0, "discord")],
+    )
+    root = _profile(tmp_path, sessions=[("stale", 1.0)])
+
+    assert session_at_launch("hephaestus", root, since=4.0) == "child"
+    assert session_at_launch("hephaestus", root, since=6.0) is None
+
+
+def test_an_operator_chat_session_is_never_adopted(tmp_path, monkeypatch):
+    _tagged_home(tmp_path, monkeypatch, [("operator-chat", 9.0, "discord")])
+
+    assert session_at_launch("ghost", since=1.0) is None
+
+
+def test_read_activity_reads_through_to_the_gateway_store(tmp_path, monkeypatch):
+    calls = json.dumps([{"function": {"name": "patch", "arguments": {"path": "orchestrator/engine.py"}}}])
+    home = _tagged_home(tmp_path, monkeypatch, [("child", 5.0, "subagent")])
+    conn = sqlite3.connect(home / "state.db")
+    conn.execute("INSERT INTO messages VALUES ('child', NULL, ?, 6.0)", (calls,))
+    conn.commit()
+    conn.close()
+    root = _profile(tmp_path, sessions=[("stale", 1.0)], messages=[("stale", "read_file", None, 1.5)])
+
+    assert session_at_launch("hephaestus", root, since=4.0) == "child"
+    assert read_activity("hephaestus", "child", root) == ("patch", "orchestrator/engine.py")
 
 
 def test_make_provider_reads_the_db_and_formats_the_line(tmp_path):

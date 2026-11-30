@@ -16,6 +16,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pytest
 from test_engine import FakeLifecycle, make_engine
 
 from orchestrator import worker_activity
@@ -28,6 +29,18 @@ from orchestrator.chains import (
 
 HOP_DEADLINE = 0.05
 CHAIN = ["claude-sonnet-5", "deepseek-v4-flash-go", "deepseek-v4-flash-direct"]
+
+
+@pytest.fixture(autouse=True)
+def _isolated_home(tmp_path, monkeypatch):
+    """Keep the live gateway store out of every read, as in the unit tests.
+
+    Without this the shared-store candidate is the real ``<hermes_home>/state.db``,
+    which holds this host's own sessions: a test about an unreadable store would
+    silently read a live one and judge someone else's rows.
+    """
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HERMES_PROFILES_DIR", raising=False)
 
 
 class HopLifecycle(FakeLifecycle):
@@ -77,7 +90,10 @@ def _store(profiles: Path, agent: str = "explore") -> Path:
     conn.execute("CREATE TABLE messages (session_id TEXT, role TEXT, tool_name TEXT, tool_calls TEXT, timestamp REAL)")
     # The profile's previous work: a readable store whose pinned session (the
     # newest one at launch) has written nothing yet.
-    conn.execute("INSERT INTO sessions VALUES ('seed', 1.0)")
+    conn.execute("INSERT INTO sessions VALUES ('seed', ?)", (time.time() + 60.0,))
+    # The child's rows land after the parent's launch clock, so the seeded start
+    # must not look older than the launch or the binding — and the whole hop
+    # verdict — reads as unknown instead of silence.
     conn.execute("INSERT INTO messages VALUES ('seed', 'assistant', NULL, NULL, 1.0)")
     conn.commit()
     conn.close()
@@ -145,13 +161,18 @@ def test_a_persona_with_no_profile_dir_survives_a_live_host_store(tmp_path, monk
     """No profile dir + a busy ``<hermes_home>/state.db`` is still *unknown*.
 
     This is the regression guard for the fallback that pinned ``tester`` to the
-    gateway's own session: the host store must never answer for the worker.
+    gateway's own session: that store may be opened (a worker spawned by the
+    gateway writes its child session there), but the host store must never answer
+    for the worker unless the host tagged the row ``subagent``.
     """
     host = _host_store(tmp_path / "home")
     assert host.is_file()
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     monkeypatch.delenv("HERMES_PROFILES_DIR", raising=False)
-    assert worker_activity.activity_store("explore") is None
+    assert worker_activity.activity_store("explore") == host
+    # Readable, and still not this worker's: untagged rows are not adopted.
+    assert worker_activity.session_store("explore", "gateway-session") is None
+    assert worker_activity.session_at_launch("explore") is None
 
     lifecycle, engine = _engine((), CHAIN[:1], ready_after=HOP_DEADLINE * 6)
 
