@@ -144,9 +144,7 @@ def activity_store(agent: str, profiles_dir: Any = None, profile: Any = None) ->
     return None
 
 
-def session_at_launch(
-    agent: str, profiles_dir: Any = None, since: float = 0.0, profile: Any = None
-) -> str | None:
+def session_at_launch(agent: str, profiles_dir: Any = None, since: float = 0.0, profile: Any = None) -> str | None:
     """The agent profile's newest session id, or None when it cannot be read.
 
     The spike (module docstring) proved the launch handle names no child session,
@@ -177,9 +175,7 @@ def session_at_launch(
         return None
 
 
-def read_activity(
-    agent: str, session_id: str, profiles_dir: Any = None, profile: Any = None
-) -> tuple[str, str] | None:
+def read_activity(agent: str, session_id: str, profiles_dir: Any = None, profile: Any = None) -> tuple[str, str] | None:
     """The session's newest tool call as ``(tool_name, target)``, or None.
 
     An assistant row carrying ``tool_calls`` is the authoritative "this is what
@@ -217,9 +213,7 @@ def read_activity(
     return None
 
 
-def last_message_at(
-    agent: str, session_id: str, profiles_dir: Any = None, profile: Any = None
-) -> float | None:
+def last_message_at(agent: str, session_id: str, profiles_dir: Any = None, profile: Any = None) -> float | None:
     """When the session last wrote a message, as an epoch second, or None.
 
     This is the watchdog's only honest liveness signal: a child that is still
@@ -249,9 +243,7 @@ def last_message_at(
         return None
 
 
-def open_tool_call_at(
-    agent: str, session_id: str, profiles_dir: Any = None, profile: Any = None
-) -> float | None:
+def open_tool_call_at(agent: str, session_id: str, profiles_dir: Any = None, profile: Any = None) -> float | None:
     """When the session's newest message is a tool call still awaiting its result, else None.
 
     A call writes its assistant row when issued and nothing until it returns, so

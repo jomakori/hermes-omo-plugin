@@ -1795,12 +1795,8 @@ class OmoEngine:
 
             profiles = self._config("activity_profiles_dir", None)
             profile = self._activity_profile()
-            last = worker_activity.last_message_at(
-                worker.agent_name, worker.activity_session, profiles, profile
-            )
-            opened = worker_activity.open_tool_call_at(
-                worker.agent_name, worker.activity_session, profiles, profile
-            )
+            last = worker_activity.last_message_at(worker.agent_name, worker.activity_session, profiles, profile)
+            opened = worker_activity.open_tool_call_at(worker.agent_name, worker.activity_session, profiles, profile)
             if opened is not None:
                 alive_until = opened + worker_activity.TOOL_CALL_OPEN_TTL_SECONDS
                 last = alive_until if last is None else max(last, alive_until)

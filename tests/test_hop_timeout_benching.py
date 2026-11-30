@@ -74,9 +74,7 @@ def _store(profiles: Path, agent: str = "explore") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
-    conn.execute(
-        "CREATE TABLE messages (session_id TEXT, role TEXT, tool_name TEXT, tool_calls TEXT, timestamp REAL)"
-    )
+    conn.execute("CREATE TABLE messages (session_id TEXT, role TEXT, tool_name TEXT, tool_calls TEXT, timestamp REAL)")
     # The profile's previous work: a readable store whose pinned session (the
     # newest one at launch) has written nothing yet.
     conn.execute("INSERT INTO sessions VALUES ('seed', 1.0)")
@@ -91,9 +89,7 @@ def _host_store(home: Path) -> Path:
     (home / "profiles").mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(home / "state.db")
     conn.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
-    conn.execute(
-        "CREATE TABLE messages (session_id TEXT, role TEXT, tool_name TEXT, tool_calls TEXT, timestamp REAL)"
-    )
+    conn.execute("CREATE TABLE messages (session_id TEXT, role TEXT, tool_name TEXT, tool_calls TEXT, timestamp REAL)")
     conn.execute("INSERT INTO sessions VALUES ('gateway-session', 1.0)")
     conn.execute("INSERT INTO messages VALUES ('gateway-session', 'assistant', 'read_file', NULL, 2.0)")
     conn.commit()
@@ -127,9 +123,7 @@ def _engine(
 def test_an_unreadable_store_is_unknown_and_never_kills_a_healthy_hop(tmp_path):
     """The OKT-297 case: no store for the agent, so no verdict on its progress."""
     profiles = tmp_path / "profiles"  # no agent dir inside it at all
-    lifecycle, engine = _engine(
-        (), CHAIN[:1], profiles=profiles, ready_after=HOP_DEADLINE * 6
-    )
+    lifecycle, engine = _engine((), CHAIN[:1], profiles=profiles, ready_after=HOP_DEADLINE * 6)
     assert worker_activity.activity_store("explore", profiles) is None
 
     started = time.time()
@@ -195,9 +189,7 @@ def test_a_readable_store_that_stays_silent_kills_the_hop_and_names_the_deadline
 def test_a_readable_store_with_activity_inside_the_hop_is_left_alone(tmp_path):
     profiles = tmp_path / "profiles"
     assert _store(profiles).is_file()
-    lifecycle, engine = _engine(
-        (), CHAIN[:1], profiles=profiles, ready_after=HOP_DEADLINE * 6, activity=time.time
-    )
+    lifecycle, engine = _engine((), CHAIN[:1], profiles=profiles, ready_after=HOP_DEADLINE * 6, activity=time.time)
 
     started = time.time()
     out = engine.dispatch(goal="write the module", target="explore")
