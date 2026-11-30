@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import logging
 import os
 import re
 import threading
@@ -15,10 +16,15 @@ from orchestrator.admission import DEFAULT_ADMISSION_CAP, AdmissionGate
 from orchestrator.artifact_verify import COULD_NOT_CHECK, default_verifier, verification_for
 from orchestrator.boundary import claim_boundary
 from orchestrator.chains import (
+    BOUNDED_BENCH_SECONDS,
     HOP_REASON_PROVIDER_UNUSABLE,
     HOP_REASON_UNVERIFIABLE,
+    bench_layer,
     classify_failure_reason,
     client_disconnected,
+    hop_dead,
+    hop_timeout_message,
+    layer_of,
     provider_exhausted,
     refusal_message,
     render_hop_trail,
@@ -49,6 +55,8 @@ from orchestrator.retry_policy import (
 )
 from orchestrator.self_patch import SELF_PATCH_ORIGIN, build_self_patch_task
 from roster import AGENTS, CATEGORIES, ROLE_ALIASES
+
+logger = logging.getLogger(__name__)
 
 # The last element of a chain is the premium, quota-bounded route, so the hop onto
 # it hands over a brief plus artifacts instead of re-sending the whole launch
@@ -1189,7 +1197,10 @@ class OmoEngine:
 
             worker.activity_session = (
                 worker_activity.session_at_launch(
-                    worker.agent_name, self._config("activity_profiles_dir", None), since=worker.started_at
+                    worker.agent_name,
+                    self._config("activity_profiles_dir", None),
+                    since=worker.started_at,
+                    profile=self._activity_profile(),
                 )
                 or ""
             )
@@ -1351,6 +1362,7 @@ class OmoEngine:
         last_error = ""
         last_reason = ""
         stall_retried = False
+        dead_hops: list[str] = []
         if state.refused_probes:
             # Every rung was benched and none answered the one re-probe pass: the
             # bench still tells the truth, so refuse here instead of paying for
@@ -1449,9 +1461,10 @@ class OmoEngine:
                 error = self._result_error(result)
             except WatchdogStop as exc:
                 error = str(exc)
-                if not stall_retried and not worker.cancel_requested:
+                if not stall_retried and not worker.cancel_requested and not hop_dead(error):
                     # One resume on the same model before the hop fails: the brief says
                     # where the child stopped, so the retry does not start from zero.
+                    # A hop that never streamed has no such place, so it is not resumed.
                     stall_retried = True
                     request = self._resume_request(request)
                     continue
@@ -1476,6 +1489,11 @@ class OmoEngine:
                 break
             reason = classify_failure_reason(status=status_from_message(error), message=error)
             last_reason = reason
+            if hop_dead(error):
+                # The rung accepted the request and never streamed: hold its layer
+                # out of the next walk for a bounded window, then move on.
+                dead_hops.append(request.model or "")
+                bench_layer(layer_of(request.model or ""), time.time() + BOUNDED_BENCH_SECONDS)
             if not state.retryable(status=status_from_message(error), message=error):
                 state.record_failure(request.model or "", reason=reason, message=error)
                 break
@@ -1493,6 +1511,10 @@ class OmoEngine:
             worker.error = last_error or "cancelled"
         else:
             worker.status = FAILED
+            # Every hop that was tried hung, so the row says that once for the whole
+            # walk rather than leaving the last rung's text to stand for all of them.
+            if dead_hops and len(dead_hops) == len(state.hop_history):
+                last_error = hop_timeout_message(dead_hops, self._hop_seconds())
             worker.error = last_error
             if last_reason != HOP_REASON_PROVIDER_UNUSABLE:
                 # A walk that ends on a drained-quota hop (GitHub Copilot's 402
@@ -1702,8 +1724,9 @@ class OmoEngine:
 
         A stall is only declared on evidence: the pinned session's newest message
         must have been readable and must have stopped advancing. No signal (no
-        session, unreadable store, a host that keeps no transcript) means no
-        judgement, and the hard timeout stays the only bound.
+        session, an unreadable store, a host that keeps no transcript) means no
+        judgement, and the hard timeout stays the only bound. The per-hop deadline
+        follows the same rule: silence counts only once a store has opened.
 
         Returns ``(result, "")`` when the child finished, or ``(None, reason)``
         when it was stopped — the caller cancels and fails the hop.
@@ -1718,6 +1741,7 @@ class OmoEngine:
         last_activity = started
         last_beat = started
         saw_activity = False  # a stall is only real once evidence has been seen at all
+        store_readable = None  # unknown until the hop deadline needs a verdict
         while True:
             remaining = deadline - time.time()
             if remaining <= 0:
@@ -1734,8 +1758,13 @@ class OmoEngine:
                 self._emit_activity_transcript(worker, self._config("activity_profiles_dir", None))
             idle = max(0.0, time.time() - last_activity)
             if not saw_activity and hop > 0 and time.time() - started >= hop:
-                # Zero signal ever read from this hop: waiting longer only extends the hang.
-                return None, f"hop made no progress in {hop:g}s (hop_timeout_seconds={hop:g})"
+                if store_readable is None:
+                    store_readable = self._activity_store_readable(worker)
+                if store_readable:
+                    # A readable store that showed nothing is real evidence of a hang.
+                    elapsed = time.time() - started
+                    model = worker.model or "the model"
+                    return None, f"hop made no progress in {elapsed:.1f}s on {model} (hop_timeout_seconds={hop:g})"
             if saw_activity and stall > 0 and idle >= stall:
                 return None, (f"watchdog stopped it: no activity for {int(idle)}s (worker_stall_seconds={int(stall)})")
             now = time.time()
@@ -1765,14 +1794,44 @@ class OmoEngine:
             from orchestrator import worker_activity  # noqa: PLC0415 - optional
 
             profiles = self._config("activity_profiles_dir", None)
-            last = worker_activity.last_message_at(worker.agent_name, worker.activity_session, profiles)
-            opened = worker_activity.open_tool_call_at(worker.agent_name, worker.activity_session, profiles)
+            profile = self._activity_profile()
+            last = worker_activity.last_message_at(worker.agent_name, worker.activity_session, profiles, profile)
+            opened = worker_activity.open_tool_call_at(worker.agent_name, worker.activity_session, profiles, profile)
             if opened is not None:
                 alive_until = opened + worker_activity.TOOL_CALL_OPEN_TTL_SECONDS
                 last = alive_until if last is None else max(last, alive_until)
             return last
         except Exception:
             return None
+
+    def _activity_profile(self) -> str | None:
+        """The profile this run's workers write under, when one is recorded."""
+        value = str(self._config("activity_profile", "") or "").strip()
+        return value or None
+
+    def _activity_store_readable(self, worker: Worker) -> bool:
+        """Whether this worker's activity store opens at all.
+
+        False is *unknown*, not silence: a named OMO persona (``tester``,
+        ``sisyphus``) runs under the default profile and may have no store of its
+        own, so no observed activity proves nothing and must never fail the hop.
+        """
+        try:
+            from orchestrator import worker_activity  # noqa: PLC0415 - optional
+
+            profiles = self._config("activity_profiles_dir", None)
+            profile = self._activity_profile()
+            if worker_activity.activity_store(worker.agent_name, profiles, profile) is not None:
+                return True
+            tried = ", ".join(
+                str(path) for path in worker_activity.store_candidates(worker.agent_name, profiles, profile)
+            )
+            logger.debug(
+                "hop progress unknown for agent %s: no activity store opened (tried %s)", worker.agent_name, tried
+            )
+            return False
+        except Exception:
+            return False
 
     def _beat(self, run: Run, worker: Worker, elapsed: float, idle: float) -> None:
         """Announce a child that is still running, so a stall is visible while it happens."""
@@ -1794,8 +1853,14 @@ class OmoEngine:
         return float(self._config("worker_stall_seconds", 360))
 
     def _hop_seconds(self) -> float:
-        """How long a hop may run with nothing readable back before it counts as dead."""
-        return float(self._config("hop_timeout_seconds", 300))
+        """How long a hop may run with nothing readable back before it counts as dead.
+
+        Time to first signal, not a budget for the whole run: a rung that accepts
+        the request and streams nothing is dead on that alias (a direct probe of
+        the same model answered in ~3s), and the walk must reach its next hop
+        rather than sit until `worker_timeout_seconds`. Default 120s.
+        """
+        return float(self._config("hop_timeout_seconds", 120))
 
     def _slice_seconds(self) -> float:
         """How often the watchdog looks at a running child."""

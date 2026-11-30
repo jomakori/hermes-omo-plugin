@@ -38,10 +38,12 @@ from orchestrator.status_message import render_activity
 TOOL_CALL_OPEN_TTL_SECONDS = 900.0
 
 __all__ = [
+    "activity_store",
     "make_activity_provider",
     "profiles_root",
     "read_activity",
     "session_at_launch",
+    "store_candidates",
 ]
 
 # The argument keys that name *what* a tool call is aimed at, in the order most
@@ -90,30 +92,65 @@ def profiles_root(profiles_dir: Any = None) -> Path | None:
     return home / "profiles" if home is not None else None
 
 
-def _db_path(agent: str, profiles_dir: Any = None) -> Path | None:
-    name = str(agent or "").strip()
-    if not name:
-        return None
-    root = profiles_root(profiles_dir)
-    if root is None:
-        return None
-    path = root / name / "state.db"
-    return path if path.is_file() else None
-
-
 def _connect(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.25)
     conn.row_factory = sqlite3.Row
     return conn
 
 
-def session_at_launch(agent: str, profiles_dir: Any = None, since: float = 0.0) -> str | None:
+def store_candidates(agent: str, profiles_dir: Any = None, profile: Any = None) -> list[Path]:
+    """Every store this agent's activity could live in, in resolution order.
+
+    Only two kinds of store ever qualify: the agent's own profile
+    (``<profiles_root>/<agent>/state.db``) and, when the run names one, that run's
+    profile (``<profiles_root>/<run profile>/state.db``). The shared
+    ``<hermes_home>/state.db`` is *not* a candidate: it is the gateway's own store,
+    holding every session on the host, not this worker's. A named OMO persona
+    (``tester``, ``sisyphus``) with no profile directory of its own therefore has
+    **no observable store at all** — liveness for it is unknown, not "silent", and
+    a caller must never read that as a stall (OKT-297: falling back to the shared
+    store pinned such a worker to an unrelated gateway session instead).
+    """
+    paths: list[Path] = []
+    root = profiles_root(profiles_dir)
+    name = str(agent or "").strip()
+    if name and root is not None:
+        paths.append(root / name / "state.db")
+    run_profile = str(profile or "").strip()
+    if run_profile and root is not None:
+        paths.append(root / run_profile / "state.db")
+    ordered: list[Path] = []
+    for path in paths:
+        if path not in ordered:
+            ordered.append(path)
+    return ordered
+
+
+def activity_store(agent: str, profiles_dir: Any = None, profile: Any = None) -> Path | None:
+    """The first store that actually opens for this agent, or None when none does.
+
+    None means the store is *unknown*, never that the worker is silent: a caller
+    judging liveness must not read it as a stall.
+    """
+    for path in store_candidates(agent, profiles_dir, profile):
+        if not path.is_file():
+            continue
+        try:
+            with contextlib.closing(_connect(path)) as conn:
+                conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone()
+        except Exception:
+            continue
+        return path
+    return None
+
+
+def session_at_launch(agent: str, profiles_dir: Any = None, since: float = 0.0, profile: Any = None) -> str | None:
     """The agent profile's newest session id, or None when it cannot be read.
 
     The spike (module docstring) proved the launch handle names no child session,
     so this is the mapping: captured once, at launch, and pinned on the worker.
     """
-    path = _db_path(agent, profiles_dir)
+    path = activity_store(agent, profiles_dir, profile)
     if path is None:
         return None
     try:
@@ -138,7 +175,7 @@ def session_at_launch(agent: str, profiles_dir: Any = None, since: float = 0.0) 
         return None
 
 
-def read_activity(agent: str, session_id: str, profiles_dir: Any = None) -> tuple[str, str] | None:
+def read_activity(agent: str, session_id: str, profiles_dir: Any = None, profile: Any = None) -> tuple[str, str] | None:
     """The session's newest tool call as ``(tool_name, target)``, or None.
 
     An assistant row carrying ``tool_calls`` is the authoritative "this is what
@@ -148,7 +185,7 @@ def read_activity(agent: str, session_id: str, profiles_dir: Any = None) -> tupl
     session = str(session_id or "").strip()
     if not session:
         return None
-    path = _db_path(agent, profiles_dir)
+    path = activity_store(agent, profiles_dir, profile)
     if path is None:
         return None
     try:
@@ -176,7 +213,7 @@ def read_activity(agent: str, session_id: str, profiles_dir: Any = None) -> tupl
     return None
 
 
-def last_message_at(agent: str, session_id: str, profiles_dir: Any = None) -> float | None:
+def last_message_at(agent: str, session_id: str, profiles_dir: Any = None, profile: Any = None) -> float | None:
     """When the session last wrote a message, as an epoch second, or None.
 
     This is the watchdog's only honest liveness signal: a child that is still
@@ -187,7 +224,7 @@ def last_message_at(agent: str, session_id: str, profiles_dir: Any = None) -> fl
     session = str(session_id or "").strip()
     if not session:
         return None
-    path = _db_path(agent, profiles_dir)
+    path = activity_store(agent, profiles_dir, profile)
     if path is None:
         return None
     try:
@@ -206,14 +243,14 @@ def last_message_at(agent: str, session_id: str, profiles_dir: Any = None) -> fl
         return None
 
 
-def open_tool_call_at(agent: str, session_id: str, profiles_dir: Any = None) -> float | None:
+def open_tool_call_at(agent: str, session_id: str, profiles_dir: Any = None, profile: Any = None) -> float | None:
     """When the session's newest message is a tool call still awaiting its result, else None.
 
     A call writes its assistant row when issued and nothing until it returns, so
     a long CI or test wait is silent in ``messages`` while it is in flight.
     """
     session = str(session_id or "").strip()
-    path = _db_path(agent, profiles_dir) if session else None
+    path = activity_store(agent, profiles_dir, profile) if session else None
     if path is None:
         return None
     try:
