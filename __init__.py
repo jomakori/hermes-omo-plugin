@@ -11,7 +11,7 @@ if _PLUGIN_DIR not in sys.path:
 from omo_tools.jev_tool import JEV_SCHEMA, make_jev_handler  # noqa: E402
 from omo_tools.omo_task_tool import OMO_TASK_SCHEMA, make_omo_task_handler  # noqa: E402
 from omo_tools.omo_tool import OMO_SCHEMA, make_omo_handler, render  # noqa: E402
-from orchestrator.chains import ChainResolver  # noqa: E402
+from orchestrator.chains import MIN_CHAIN_LAYERS, ChainResolver, enforce_min_layers  # noqa: E402
 from orchestrator.engine import OmoEngine  # noqa: E402
 from orchestrator.guards import GuardError, check_delegation  # noqa: E402
 from orchestrator.health_probe import gateway_probe_transport  # noqa: E402
@@ -40,6 +40,11 @@ def _settings(ctx: Any) -> dict[str, Any]:
         "categories": ctx.get_config("categories", None),
         "enabled_agents": ctx.get_config("enabled_agents", None),
     }
+
+
+def _report_short_chain(problem: str) -> None:
+    """Say a configured chain was refused, on the operator's own console."""
+    print(f"omo: chain rejected by the {MIN_CHAIN_LAYERS}-layer floor - {problem}", file=sys.stderr)
 
 
 def _jev_settings(ctx: Any) -> dict[str, Any]:
@@ -136,7 +141,14 @@ def _register_optional(ctx: Any, surface: str, *args: Any, **kwargs: Any) -> boo
 
 def register(ctx: Any) -> None:
     engine = OmoEngine(ctx, store=_store(ctx))
-    engine.chains = ChainResolver(_settings(ctx), probe=gateway_probe_transport())
+    # The three-layer floor is a rule for the whole fleet, applied once where
+    # operator settings become walkable chains. A configured chain that cannot
+    # fall back is dropped here, so the built-in roster chain stands and the
+    # refusal is printed rather than discovered as a dead turn later.
+    engine.chains = ChainResolver(
+        enforce_min_layers(_settings(ctx), on_refused=_report_short_chain),
+        probe=gateway_probe_transport(),
+    )
 
     # The live status message: one Discord message per run, edited in place as the
     # run moves. Built before the tools so the very first transition is captured.
