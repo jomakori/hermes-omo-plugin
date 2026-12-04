@@ -71,11 +71,12 @@ LAYER_KILO = "kilo"
 MIN_CHAIN_LAYERS = 3
 
 # The ladder has a shape as well as a length: the credit-free direct key is the
-# last resort, never a mid-ladder stop and never the head, and the paid lanes
-# that can still answer (Claude proxy, Go) hold one of the first two rungs. A
-# ladder that begins on the drained key pays a guaranteed 402 before reaching a
-# provider that was healthy all along, which is what `quick`, `explore` and
-# `librarian` did by starting on direct.
+# last resort, never a mid-ladder stop and never the head, and a subscription
+# lane that can still answer (Claude proxy, Go) holds one of the first two rungs
+# - a local lane may lead the read-heavy ladders when one of these sits right
+# behind it. A ladder that begins on the drained key pays a guaranteed 402 before
+# reaching a provider that was healthy all along, which is exactly what `quick`,
+# `explore` and `librarian` did.
 ORDER_HEAD_LAYERS = (LAYER_CLAUDE_PROXY, LAYER_OPENCODE_GO)
 ORDER_TAIL_LAYER = LAYER_DEEPSEEK_DIRECT
 
@@ -219,7 +220,7 @@ def chain_order_problem(chain: Sequence[str]) -> str | None:
     head = tuple(layers[:2])
     if not any(layer in ORDER_HEAD_LAYERS for layer in head):
         heads = ", ".join(ORDER_HEAD_LAYERS)
-        return f"starts [{head[0] if head else 'nothing'}]: a paid lane ({heads}) must hold the first or second hop"
+        return f"starts [{head[0] if head else 'nothing'}]: a subscription lane ({heads}) must hold the first or second hop"
     return None
 
 

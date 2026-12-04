@@ -91,9 +91,9 @@ def test_dispatch_sync_succeeds_on_primary():
     ctx, engine = make_engine(lifecycle)
     out = engine.dispatch(goal="scan the repo", target="explore")
     assert out["status"] == "succeeded"
-    assert lifecycle.launches == ["deepseek-v4-flash-go"]
-    assert out["model"] == "deepseek-v4-flash-go"
-    assert out["result"] == {"summary": "done", "model": "deepseek-v4-flash-go"}
+    assert lifecycle.launches == ["qwen3.6-35b-local"]
+    assert out["model"] == "qwen3.6-35b-local"
+    assert out["result"] == {"summary": "done", "model": "qwen3.6-35b-local"}
 
 
 def test_dispatch_falls_back_on_retryable_error():
@@ -101,7 +101,7 @@ def test_dispatch_falls_back_on_retryable_error():
     ctx, engine = make_engine(lifecycle)
     out = engine.dispatch(goal="scan the repo", target="explore")
     assert out["status"] == "succeeded"
-    assert lifecycle.launches == ["deepseek-v4-flash-go", "claude-haiku-4-5"]
+    assert lifecycle.launches == ["qwen3.6-35b-local", "claude-haiku-4-5"]
     assert out["model"] == "claude-haiku-4-5"
 
 
@@ -135,7 +135,7 @@ def test_category_dispatch_targets_junior_with_category_chain():
     _, engine = make_engine(lifecycle)
     out = engine.dispatch(goal="tiny fix", category="quick")
     assert out["agent"].startswith("sisyphus-junior")
-    assert out["model"] == "deepseek-v4-flash-go"
+    assert out["model"] == "qwen3.6-35b-local"
 
 
 def test_guard_rejections_propagate():

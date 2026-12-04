@@ -76,13 +76,13 @@ AGENTS: dict[str, AgentSpec] = {
         "librarian",
         "Research",
         "subagent",
-        (L + "deepseek-v4-flash-go", L + "claude-haiku-4-5", L + "qwen3.6-35b-local", L + "deepseek-v4-flash-direct"),
+        (L + "qwen3.6-35b-local", L + "claude-haiku-4-5", L + "deepseek-v4-flash-go", L + "deepseek-v4-flash-direct"),
     ),
     "explore": AgentSpec(
         "explore",
         "Repository Exploration",
         "subagent",
-        (L + "deepseek-v4-flash-go", L + "claude-haiku-4-5", L + "qwen3.6-35b-local", L + "deepseek-v4-flash-direct"),
+        (L + "qwen3.6-35b-local", L + "claude-haiku-4-5", L + "deepseek-v4-flash-go", L + "deepseek-v4-flash-direct"),
     ),
     "multimodal-looker": AgentSpec(
         "multimodal-looker",
@@ -137,9 +137,9 @@ ROLE_ALIASES: dict[str, str] = {
 CATEGORIES: dict[str, tuple[str, ...]] = {
     "deep": (L + "claude-sonnet-5", L + "deepseek-v4-flash-go", L + "deepseek-v4-flash-direct"),
     "quick": (
-        L + "deepseek-v4-flash-go",
-        L + "claude-haiku-4-5",
         L + "qwen3.6-35b-local",
+        L + "claude-haiku-4-5",
+        L + "deepseek-v4-flash-go",
         L + "deepseek-v4-flash-direct",
     ),
     "ultrabrain": (L + "claude-opus-5", L + "deepseek-v4-flash-go", L + "deepseek-v4-flash-direct"),

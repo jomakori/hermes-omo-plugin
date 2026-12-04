@@ -160,7 +160,7 @@ def test_the_coordinators_own_dispatch_is_placed_by_jev(monkeypatch):
     # Jev was asked with the coordinator excluded: the loop cannot route into itself.
     assert pick.call_args.kwargs["exclude"] == frozenset({"sisyphus"})
     # Only the specialist was launched; the caller did not become a second coordinator.
-    assert lifecycle.launches == ["claude-sonnet-5", "deepseek-v4-flash-go"]
+    assert lifecycle.launches == ["claude-sonnet-5", "qwen3.6-35b-local"]
     assert [event["source"] for event in _route_events(ctx)][-1] == "jev"
 
 
@@ -203,7 +203,7 @@ def test_an_explicit_target_from_the_coordinator_is_never_second_guessed(monkeyp
     assert out["agent"] == "explore · Repository Exploration"
     pick.assert_not_called()
     assert _route_events(ctx)[-1]["source"] == "static"
-    assert lifecycle.launches == ["claude-sonnet-5", "deepseek-v4-flash-go"]
+    assert lifecycle.launches == ["claude-sonnet-5", "qwen3.6-35b-local"]
 
 
 def test_an_explicit_parent_agent_outranks_the_detected_caller(monkeypatch):

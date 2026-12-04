@@ -155,7 +155,7 @@ def test_a_primary_hop_is_recorded_as_the_exit_point():
 
     # No walk happened: the single entry is the exit point of the cascade.
     assert out["status"] == "succeeded"
-    assert out["hop_history"] == [{"model": "deepseek-v4-flash-go", "reason": HOP_REASON_SUCCESS}]
+    assert out["hop_history"] == [{"model": "qwen3.6-35b-local", "reason": HOP_REASON_SUCCESS}]
 
 
 def test_a_quota_exceeded_402_walks_to_the_next_hop():
