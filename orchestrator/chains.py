@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -61,6 +61,24 @@ LAYER_CLAUDE_PROXY = "claude-proxy"
 LAYER_OPENCODE_GO = "opencode-go"
 LAYER_DEEPSEEK_DIRECT = "deepseek-direct"
 LAYER_KILO = "kilo"
+
+# Every worker walks at least three distinct layers. Two is not a fallback, it
+# is one retry: when the Claude window and the direct key both refuse on the
+# same afternoon (the 2026-12-03 shape - 500 on the shared Claude quota, 402 on
+# the drained direct balance) a two-rung chain has nothing left, and the turn
+# dies with a healthy Go lane configured but never reached. Three layers means
+# two independent accounts still stand behind any one refusal.
+MIN_CHAIN_LAYERS = 3
+
+# The ladder has a shape as well as a length: the credit-free direct key is the
+# last resort, never a mid-ladder stop and never the head, and a subscription
+# lane that can still answer (Claude proxy, Go) holds one of the first two rungs
+# - a local lane may lead the read-heavy ladders when one of these sits right
+# behind it. A ladder that begins on the drained key pays a guaranteed 402 before
+# reaching a provider that was healthy all along, which is exactly what `quick`,
+# `explore` and `librarian` did.
+ORDER_HEAD_LAYERS = (LAYER_CLAUDE_PROXY, LAYER_OPENCODE_GO)
+ORDER_TAIL_LAYER = LAYER_DEEPSEEK_DIRECT
 
 # Kilo serves this whole family through one gateway key, so one drained window
 # covers every alias in it.
@@ -157,6 +175,110 @@ def collapse_same_layer(chain: Sequence[str]) -> tuple[tuple[str, ...], tuple[tu
         else:
             skipped.append((model, kept[-1], HOP_REASON_SAME_LAYER))
     return tuple(kept), tuple(skipped)
+
+
+def chain_layers(chain: Sequence[str]) -> tuple[str, ...]:
+    """The layer of each surviving hop, in walk order."""
+    kept, _ = collapse_same_layer(chain)
+    return tuple(layer_of(model) for model in kept)
+
+
+def chain_shortfall(chain: Sequence[str]) -> str | None:
+    """Why this chain is not a walk, or None when it clears the floor.
+
+    Judged after same-layer collapse, because that is how the walk actually
+    runs: a chain that lists two aliases of one proxy is a one-rung chain
+    whatever its length looks like in the settings file.
+    """
+    layers = chain_layers(chain)
+    if len(layers) >= MIN_CHAIN_LAYERS:
+        return None
+    named = " -> ".join(layers) if layers else "nothing"
+    missing = MIN_CHAIN_LAYERS - len(layers)
+    return (
+        f"{len(layers)} layer(s) [{named}], needs {MIN_CHAIN_LAYERS}: "
+        f"{missing} more provider(s) that do not share a key, quota or proxy"
+    )
+
+
+def chain_order_problem(chain: Sequence[str]) -> str | None:
+    """Why this chain sits in the wrong order, or None when the shape holds.
+
+    The shape is: a paid lane leads (Claude proxy or Go in the first two rungs),
+    and the credit-free direct key closes. Direct in the middle or at the head
+    means the walk spends its first refusal on the key that is guaranteed to
+    refuse when the balance is dry, and reaches the lane that could have answered
+    only after that detour.
+    """
+    layers = chain_layers(chain)
+    if not layers:
+        return "no hops"
+    if layers[0] == ORDER_TAIL_LAYER:
+        return f"opens on {ORDER_TAIL_LAYER}: the last resort closes the ladder, it never leads"
+    if layers[-1] != ORDER_TAIL_LAYER:
+        return f"ends on {layers[-1]}, must end on {ORDER_TAIL_LAYER}: the last resort closes the ladder"
+    head = tuple(layers[:2])
+    if not any(layer in ORDER_HEAD_LAYERS for layer in head):
+        heads = ", ".join(ORDER_HEAD_LAYERS)
+        lead = head[0] if head else "nothing"
+        return f"starts [{lead}]: a subscription lane ({heads}) must hold the first or second hop"
+    return None
+
+
+def chain_problem(chain: Sequence[str]) -> str | None:
+    """Every rule a walkable chain must satisfy, first failure wins."""
+    return chain_shortfall(chain) or chain_order_problem(chain)
+
+
+def enforce_chain_rules(
+    config: Mapping[str, Any],
+    *,
+    on_refused: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """The settings map, minus any chain that is not a walk.
+
+    This is the boundary where operator settings become the chains the fleet
+    walks, so the floor and the shape are applied here once instead of in every
+    walker: a configured chain that cannot fall back, or that sits in the wrong
+    order, is dropped from the copy, which leaves the built-in roster chain in
+    force, and the refusal is reported so an operator learns their entry never
+    took effect. Silently honouring a two-rung chain - or one that opens on the
+    drained key - is how the 2026-12-03 dead end shipped.
+    """
+    cleaned = dict(config)
+    for scope in ("chains", "categories"):
+        table = config.get(scope)
+        if not isinstance(table, Mapping):
+            continue
+        kept: dict[str, Any] = {}
+        for name, chain in table.items():
+            problem = chain_problem(chain or ())
+            if problem is None:
+                kept[name] = chain
+                continue
+            if on_refused is not None:
+                on_refused(f"{scope}.{name}: {problem}")
+        if len(kept) != len(table):
+            cleaned[scope] = kept
+    return cleaned
+
+
+def validate_chain_config(config: Mapping[str, Any]) -> tuple[str, ...]:
+    """Every configured worker chain, judged by the floor and the shape.
+
+    Returns one readable line per offender, so a gate can report them all in a
+    single run instead of failing on the first. Empty means the whole map walks
+    at least MIN_CHAIN_LAYERS distinct layers in the required order.
+    """
+    problems: list[str] = []
+    for scope, table in (("chains", config.get("chains")), ("categories", config.get("categories"))):
+        if not isinstance(table, Mapping):
+            continue
+        for name in sorted(table):
+            problem = chain_problem(table[name] or ())
+            if problem:
+                problems.append(f"{scope}.{name}: {problem}")
+    return tuple(problems)
 
 
 def reset_at(message: str | None, *, now: float | None = None) -> float | None:
