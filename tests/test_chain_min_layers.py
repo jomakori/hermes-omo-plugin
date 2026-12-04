@@ -119,12 +119,12 @@ def test_direct_may_not_lead_a_ladder():
     assert "opens on deepseek-direct" in problem
 
 
-def test_a_paid_lane_takes_the_first_or_second_rung():
+def test_a_subscription_lane_takes_the_first_or_second_rung():
     local = "litellm/qwen3.6-35b-local"
     assert chain_order_problem((QWEN, GO, DIRECT)) is None
     problem = chain_order_problem((local, QWEN, DIRECT))
     assert problem is not None
-    assert "paid lane" in problem
+    assert "subscription lane" in problem
 
 
 def test_order_and_floor_are_reported_together():

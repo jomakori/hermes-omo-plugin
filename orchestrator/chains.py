@@ -220,7 +220,8 @@ def chain_order_problem(chain: Sequence[str]) -> str | None:
     head = tuple(layers[:2])
     if not any(layer in ORDER_HEAD_LAYERS for layer in head):
         heads = ", ".join(ORDER_HEAD_LAYERS)
-        return f"starts [{head[0] if head else 'nothing'}]: a subscription lane ({heads}) must hold the first or second hop"
+        lead = head[0] if head else "nothing"
+        return f"starts [{lead}]: a subscription lane ({heads}) must hold the first or second hop"
     return None
 
 
