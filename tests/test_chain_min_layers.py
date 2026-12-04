@@ -10,6 +10,11 @@ refusal is recorded.
 The number is judged after same-layer collapse, because that is how the walk
 runs: three aliases served by two layers is a two-rung chain no matter how long
 the settings list looks.
+
+The ladder also has a shape: a paid lane (Claude proxy or Go) holds one of the
+first two rungs, and the credit-free direct key closes. Direct in the middle or
+at the head spends the first refusal on the key that is guaranteed to refuse
+when the balance is dry, then reaches the lane that was healthy all along.
 """
 
 from __future__ import annotations
@@ -26,8 +31,10 @@ from orchestrator.chains import (  # noqa: E402
     MIN_CHAIN_LAYERS,
     ChainResolver,
     chain_layers,
+    chain_order_problem,
+    chain_problem,
     chain_shortfall,
-    enforce_min_layers,
+    enforce_chain_rules,
     validate_chain_config,
 )
 
@@ -47,7 +54,7 @@ def test_floor_is_three_layers():
     [
         (SONNET, GO, DIRECT),
         (HAIKU, GO, DIRECT),
-        (QWEN, HAIKU, GO, DIRECT),
+        (GO, HAIKU, QWEN, DIRECT),
     ],
 )
 def test_three_distinct_layers_is_a_walk(chain):
@@ -80,7 +87,7 @@ def test_enforce_drops_a_short_override_so_the_roster_chain_stands():
     config = {"chains": {"atlas": [SONNET, HAIKU]}, "categories": {"deep": [SONNET, GO, DIRECT]}}
     refused: list[str] = []
 
-    cleaned = enforce_min_layers(config, on_refused=refused.append)
+    cleaned = enforce_chain_rules(config, on_refused=refused.append)
 
     assert "atlas" not in cleaned["chains"]
     assert cleaned["categories"]["deep"] == [SONNET, GO, DIRECT]
@@ -92,26 +99,54 @@ def test_enforce_drops_a_long_but_single_layer_override():
     config = {"chains": {"explore": [SONNET, HAIKU, "litellm/claude-opus-5"]}}
     refused: list[str] = []
 
-    cleaned = enforce_min_layers(config, on_refused=refused.append)
+    cleaned = enforce_chain_rules(config, on_refused=refused.append)
 
     assert cleaned["chains"] == {}
     assert "needs 3" in refused[0]
 
 
-def test_enforce_keeps_a_compliant_override():
-    config = {"chains": {"explore": [QWEN, GO, DIRECT]}, "categories": {"quick": [QWEN, HAIKU, GO]}}
+def test_the_tail_is_always_the_direct_key():
+    assert chain_order_problem((SONNET, GO, DIRECT)) is None
+    problem = chain_order_problem((SONNET, GO, HAIKU))
+    assert problem is not None
+    assert "must end on deepseek-direct" in problem
 
-    assert enforce_min_layers(config, on_refused=lambda _: pytest.fail("nothing to refuse")) == config
+
+def test_direct_may_not_lead_a_ladder():
+    """`quick` used to open on the drained key: a guaranteed 402 before a live lane."""
+    problem = chain_order_problem((DIRECT, GO, HAIKU))
+    assert problem is not None
+    assert "opens on deepseek-direct" in problem
+
+
+def test_a_paid_lane_takes_the_first_or_second_rung():
+    local = "litellm/qwen3.6-35b-local"
+    assert chain_order_problem((QWEN, GO, DIRECT)) is None
+    problem = chain_order_problem((local, QWEN, DIRECT))
+    assert problem is not None
+    assert "paid lane" in problem
+
+
+def test_order_and_floor_are_reported_together():
+    assert chain_problem((GO, HAIKU, DIRECT)) is None
+    assert chain_problem((GO, HAIKU)) is not None  # too short
+    assert chain_problem((GO, HAIKU, "litellm/qwen3.6-35b-local")) is not None  # wrong tail
+
+
+def test_enforce_keeps_a_compliant_override():
+    config = {"chains": {"explore": [GO, HAIKU, QWEN, DIRECT]}, "categories": {"quick": [GO, HAIKU, DIRECT]}}
+
+    assert enforce_chain_rules(config, on_refused=lambda _: pytest.fail("nothing to refuse")) == config
 
 
 def test_enforce_leaves_the_rest_of_the_settings_alone():
     config = {"max_fallback_attempts": 6, "chains": None, "runtime_fallback": {"enabled": True}}
 
-    assert enforce_min_layers(config) == config
+    assert enforce_chain_rules(config) == config
 
 
 def test_the_enforced_map_is_what_the_resolver_walks():
-    cleaned = enforce_min_layers({"chains": {"atlas": [SONNET, HAIKU]}})
+    cleaned = enforce_chain_rules({"chains": {"atlas": [SONNET, HAIKU]}})
     resolver = ChainResolver(cleaned)
 
     assert resolver.chain_for("atlas", (SONNET, GO, DIRECT)) == (SONNET, GO, DIRECT)
@@ -120,7 +155,7 @@ def test_the_enforced_map_is_what_the_resolver_walks():
 def test_validate_chain_config_names_every_offender():
     config = {
         "chains": {"atlas": [SONNET, GO, DIRECT], "metis": [SONNET, DIRECT]},
-        "categories": {"deep": [SONNET, GO, DIRECT], "quick": [QWEN, HAIKU]},
+        "categories": {"deep": [SONNET, GO, DIRECT], "quick": [GO, QWEN]},
     }
 
     problems = validate_chain_config(config)
@@ -134,10 +169,10 @@ def test_validate_chain_config_accepts_the_live_map():
     config = {
         "chains": {
             "atlas": [SONNET, GO, DIRECT],
-            "explore": [QWEN, HAIKU, GO, DIRECT],
+            "explore": [GO, HAIKU, QWEN, DIRECT],
             "sisyphus": [GO, HAIKU, DIRECT],
         },
-        "categories": {"deep": [SONNET, GO, DIRECT], "quick": [QWEN, HAIKU, GO, DIRECT]},
+        "categories": {"deep": [SONNET, GO, DIRECT], "quick": [GO, HAIKU, QWEN, DIRECT]},
     }
 
     assert validate_chain_config(config) == ()

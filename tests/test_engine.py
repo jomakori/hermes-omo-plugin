@@ -91,9 +91,9 @@ def test_dispatch_sync_succeeds_on_primary():
     ctx, engine = make_engine(lifecycle)
     out = engine.dispatch(goal="scan the repo", target="explore")
     assert out["status"] == "succeeded"
-    assert lifecycle.launches == ["deepseek-v4-flash-direct"]
-    assert out["model"] == "deepseek-v4-flash-direct"
-    assert out["result"] == {"summary": "done", "model": "deepseek-v4-flash-direct"}
+    assert lifecycle.launches == ["deepseek-v4-flash-go"]
+    assert out["model"] == "deepseek-v4-flash-go"
+    assert out["result"] == {"summary": "done", "model": "deepseek-v4-flash-go"}
 
 
 def test_dispatch_falls_back_on_retryable_error():
@@ -101,8 +101,8 @@ def test_dispatch_falls_back_on_retryable_error():
     ctx, engine = make_engine(lifecycle)
     out = engine.dispatch(goal="scan the repo", target="explore")
     assert out["status"] == "succeeded"
-    assert lifecycle.launches == ["deepseek-v4-flash-direct", "deepseek-v4-flash-go"]
-    assert out["model"] == "deepseek-v4-flash-go"
+    assert lifecycle.launches == ["deepseek-v4-flash-go", "claude-haiku-4-5"]
+    assert out["model"] == "claude-haiku-4-5"
 
 
 def test_dispatch_exhausts_chain_then_fails():
@@ -135,7 +135,7 @@ def test_category_dispatch_targets_junior_with_category_chain():
     _, engine = make_engine(lifecycle)
     out = engine.dispatch(goal="tiny fix", category="quick")
     assert out["agent"].startswith("sisyphus-junior")
-    assert out["model"] == "deepseek-v4-flash-direct"
+    assert out["model"] == "deepseek-v4-flash-go"
 
 
 def test_guard_rejections_propagate():

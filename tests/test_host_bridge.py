@@ -375,7 +375,7 @@ def test_a_sync_dispatch_registers_one_row_and_tees_the_same_lines(host, omo_liv
     assert [entry["subagent_id"] for entry in host.registered] == ["sa_default"]
     entry = host.registered[0]
     assert entry["goal"] == "scan the repo"
-    assert entry["model"] == "deepseek-v4-flash-direct"
+    assert entry["model"] == "deepseek-v4-flash-go"
     assert entry["owner_agent_session_id"] == engine.runs[out["run_id"]].session_id
     assert entry["live_transcript"] == str(host.path)
     # Same seam: the private feed still has its own launch and result lines.

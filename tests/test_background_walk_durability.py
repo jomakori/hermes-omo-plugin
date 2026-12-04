@@ -129,7 +129,7 @@ def test_a_background_walk_outlives_the_transient_tool_loop(live_dir):
     assert out["status"] == "running"
 
     assert _wait_until_settled(engine, out["run_id"]) == "SUCCEEDED"
-    assert lifecycle.launches == ["deepseek-v4-flash-direct"]
+    assert lifecycle.launches == ["deepseek-v4-flash-go"]
 
     transcript = _wait_for_kind(live_dir / f"{out['run_id']}.jsonl", "result", seconds=5.0)
     kinds = [line["kind"] for line in transcript]
