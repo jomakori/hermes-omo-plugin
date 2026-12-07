@@ -290,6 +290,43 @@ def test_a_stalled_child_gets_one_resume_before_the_hop_fails():
     assert len(lifecycle.launches) == 2, "one resume, then the stall fails the hop"
 
 
+def test_the_stall_default_is_900_seconds_not_360():
+    """The default must sit well clear of a deep-agent's quiet reasoning hops
+    (minutes with no tool call) while staying comfortably under the 1800s
+    hard timeout. 360s was firing on live, working children; 900s is the
+    fix."""
+    lifecycle = SlowLifecycle()
+    ctx = FakeCtx(lifecycle, {"worker_timeout_seconds": 5, "worker_activity_slice_seconds": 0.01})
+    engine = OmoEngine(ctx, lifecycle=lifecycle, request_factory=request_factory)
+    engine.chains = ChainResolver(ctx._config)
+
+    assert engine._stall_seconds() == 900.0
+
+
+def test_a_worker_quiet_for_400s_then_800s_is_not_stopped_under_the_new_bound():
+    """Regression for the old 360s default: a deep-agent worker idle 400s,
+    and later 800s, mid-reasoning must survive under the 900s bound — the
+    old default would have killed it well before either mark."""
+    lifecycle = SlowLifecycle(slices=20)
+    ctx, engine = make_engine(lifecycle, {"worker_stall_seconds": 900, "worker_timeout_seconds": 5})
+    calls = {"n": 0}
+
+    def activity(worker):
+        calls["n"] += 1
+        # First half of the run reports 400s idle, second half 800s idle —
+        # both comfortably short of the 900s bound, unlike the old 360s one.
+        idle_offset = 400 if calls["n"] <= 10 else 800
+        return time.time() - idle_offset
+
+    engine._activity_at = activity
+
+    out = engine.dispatch(goal="scan the repo", target="explore")
+
+    assert out["status"] == "succeeded"
+    assert lifecycle.cancelled == []
+    assert calls["n"] > 10, "the test must actually exercise both the 400s and 800s idle marks"
+
+
 def test_the_resume_brief_names_branch_sha_and_status():
     lifecycle = SlowLifecycle()
     _, engine = make_engine(lifecycle)

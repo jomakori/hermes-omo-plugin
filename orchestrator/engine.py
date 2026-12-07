@@ -1851,11 +1851,14 @@ class OmoEngine:
     def _stall_seconds(self) -> float:
         """How long a child may go without writing a message before it is stopped.
 
-        Six minutes: well past the slowest single tool call a worker makes in
-        practice, and short enough that a hung child costs a fraction of the
-        thirty-minute hard timeout it used to burn.
+        Fifteen minutes, not six: a deep-agent worker legitimately goes quiet for
+        several minutes at a time mid-reasoning hop — no tool call, no message —
+        before it writes again, and six minutes was firing on live workers doing
+        exactly that, not on hung ones. Fifteen minutes still sits comfortably
+        under the thirty-minute hard timeout, which remains the only bound on a
+        child that truly never comes back.
         """
-        return float(self._config("worker_stall_seconds", 360))
+        return float(self._config("worker_stall_seconds", 900))
 
     def _hop_seconds(self) -> float:
         """How long a hop may run with nothing readable back before it counts as dead.
