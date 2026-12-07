@@ -154,7 +154,7 @@ RESUME_NOTE = (
 
 DEFAULT_BACKOFF_BASE_SECONDS = 1.0
 DEFAULT_BACKOFF_FACTOR = 2.0
-# Capped well under the watchdog's own stall window (360s) and nowhere near
+# Capped well under the watchdog's own stall window (900s) and nowhere near
 # the hard timeout (1800s): backoff between retry attempts must never itself
 # look like a stall.
 DEFAULT_BACKOFF_CAP_SECONDS = 30.0
