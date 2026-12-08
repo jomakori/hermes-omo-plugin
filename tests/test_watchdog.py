@@ -294,21 +294,16 @@ def test_a_child_mid_answer_is_not_stalled(tmp_path):
     profile.mkdir()
     conn = sqlite3.connect(profile / "state.db")
     conn.execute(
-        "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, "
-        "role TEXT, tool_calls TEXT, timestamp REAL)"
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, tool_calls TEXT, timestamp REAL)"
     )
-    conn.execute(
-        "INSERT INTO messages (session_id, role, timestamp) VALUES ('s', 'tool', 1000.0)"
-    )
+    conn.execute("INSERT INTO messages (session_id, role, timestamp) VALUES ('s', 'tool', 1000.0)")
     conn.commit()
     conn.close()
 
     assert worker_activity.reply_pending("hephaestus", "s", tmp_path) is True
 
     conn = sqlite3.connect(profile / "state.db")
-    conn.execute(
-        "INSERT INTO messages (session_id, role, timestamp) VALUES ('s', 'assistant', 1001.0)"
-    )
+    conn.execute("INSERT INTO messages (session_id, role, timestamp) VALUES ('s', 'assistant', 1001.0)")
     conn.commit()
     conn.close()
     assert worker_activity.reply_pending("hephaestus", "s", tmp_path) is False
