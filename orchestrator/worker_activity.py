@@ -346,6 +346,32 @@ def open_tool_call_at(agent: str, session_id: str, profiles_dir: Any = None, pro
         return None
 
 
+def reply_pending(agent: str, session_id: str, profiles_dir: Any = None, profile: Any = None) -> bool:
+    """Whether the session's newest message leaves the model owing a reply.
+
+    A tool call writes its result row and then the child thinks — generating one long
+    answer writes nothing at all until it lands. Judged by message timestamps alone that
+    silence is indistinguishable from a hang, so a single slow generation used to be
+    killed at the stall bound. A newest row that is a tool result (or the launching turn)
+    means the model is mid-answer: no stall, and the hard timeout stays the only bound.
+    """
+    session = str(session_id or "").strip()
+    path = session_store(agent, session, profiles_dir, profile) if session else None
+    if path is None:
+        return False
+    try:
+        with contextlib.closing(_connect(path)) as conn:
+            row = conn.execute(
+                "SELECT role FROM messages WHERE session_id = ? ORDER BY timestamp DESC, rowid DESC LIMIT 1",
+                (session,),
+            ).fetchone()
+    except Exception:
+        return False
+    if row is None or not row[0]:
+        return False
+    return str(row[0]) != "assistant"
+
+
 def _from_tool_calls(raw: Any) -> tuple[str, str] | None:
     """Parse the newest ``tool_calls`` JSON into ``(tool_name, target)``."""
     try:

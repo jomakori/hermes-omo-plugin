@@ -7,6 +7,7 @@ kill a working child.
 """
 
 import dataclasses
+import sqlite3
 import time
 
 from orchestrator import engine as engine_module
@@ -276,6 +277,36 @@ def test_open_tool_call_is_alive_until_its_result_lands(tmp_path):
     conn.close()
     assert worker_activity.open_tool_call_at("hephaestus", "s", tmp_path) is None
     assert worker_activity.open_tool_call_at("hephaestus", "missing", tmp_path) is None
+
+
+def test_a_child_mid_answer_is_not_stalled(tmp_path):
+    """The gap between a tool result and the answer that lands on top of it is not a stall.
+
+    One long generation writes nothing until it completes, so a slow model and a hung
+    child look identical to a timestamp read. With a reply owed the child reads as alive;
+    the hard timeout still bounds it.
+    """
+    import time
+
+    from orchestrator import worker_activity
+
+    profile = tmp_path / "hephaestus"
+    profile.mkdir()
+    conn = sqlite3.connect(profile / "state.db")
+    conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, tool_calls TEXT, timestamp REAL)")
+    conn.execute("INSERT INTO messages (session_id, role, tool_calls, timestamp) VALUES ('s', 'tool', NULL, 1000.0)")
+    conn.commit()
+    conn.close()
+
+    assert worker_activity.reply_pending("hephaestus", "s", tmp_path) is True
+
+    conn = sqlite3.connect(profile / "state.db")
+    conn.execute("INSERT INTO messages (session_id, role, tool_calls, timestamp) VALUES ('s', 'assistant', NULL, 1001.0)")
+    conn.commit()
+    conn.close()
+    assert worker_activity.reply_pending("hephaestus", "s", tmp_path) is False
+    landed = worker_activity.last_message_at("hephaestus", "s", tmp_path)
+    assert landed is not None and landed < time.time() - 1
 
 
 def test_a_stalled_child_gets_one_resume_before_the_hop_fails():
