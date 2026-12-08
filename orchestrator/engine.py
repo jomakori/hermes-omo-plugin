@@ -1785,6 +1785,11 @@ class OmoEngine:
         A tool call still awaiting its result writes nothing until it returns, so
         it counts as alive for TOOL_CALL_OPEN_TTL_SECONDS from when it was issued.
         Open longer than that, it is silence and the watchdog may stop it.
+
+        A child that is mid-answer writes nothing either: one long generation lands
+        as a single row, so a slow model looks exactly like a hung one. While the
+        newest message leaves a reply owed, the child counts as alive now — the hard
+        timeout remains the bound.
         """
         # The child's session row may not exist yet at launch; retry the binding each slice.
         self._capture_activity_session(worker)
@@ -1800,6 +1805,9 @@ class OmoEngine:
             if opened is not None:
                 alive_until = opened + worker_activity.TOOL_CALL_OPEN_TTL_SECONDS
                 last = alive_until if last is None else max(last, alive_until)
+            if worker_activity.reply_pending(worker.agent_name, worker.activity_session, profiles, profile):
+                now = time.time()
+                last = now if last is None else max(last, now)
             return last
         except Exception:
             return None

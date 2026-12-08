@@ -74,7 +74,7 @@ Settings live in `plugins.entries.omo.settings`. Model names resolve through the
 | `chains` | `roster.py` | Per-agent model chains, primary first |
 | `max_parallel` | `4` | Tasks in flight for one graph dispatch |
 | `max_review_cycles` | `1` | Reviewer passes per task; `0` disables review |
-| `worker_stall_seconds` | `900` | No new message for this long ⇒ stop the child; `0` disables |
+| `worker_stall_seconds` | `900` | No new message for this long while the child owes nothing ⇒ stop the child; a child whose last row is a tool result or that has not yet answered is mid-generation and stays alive; `0` disables |
 | `hop_timeout_seconds` | `120` | A hop that shows no sign of life this long is failed, its layer benched, and the chain moves on; `0` disables |
 | `admission_cap` | `2` | Child calls in flight at once (`admission_per_provider` / `admission_per_model` narrow it) |
 | `state_path` | `~/.omo/runs.json` | Where the run registry is persisted |

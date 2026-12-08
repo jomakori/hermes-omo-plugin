@@ -15,6 +15,7 @@ import pytest
 from orchestrator.worker_activity import (
     make_activity_provider,
     read_activity,
+    reply_pending,
     session_at_launch,
     store_candidates,
 )
@@ -77,6 +78,36 @@ def test_read_activity_falls_back_to_a_tool_result_row(tmp_path):
 def test_read_activity_returns_none_for_an_unknown_session(tmp_path):
     root = _profile(tmp_path, messages=[("s1", None, json.dumps([{"function": {"name": "x"}}]), 1.0)])
     assert read_activity("hephaestus", "other", root) is None
+
+
+def _roled_profile(tmp_path, rows, agent="hephaestus"):
+    """A profile store whose messages carry the role the watchdog reads."""
+    root = tmp_path / "profiles"
+    db = root / agent / "state.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+    conn.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+    conn.execute("INSERT INTO sessions VALUES ('s1', 1.0)")
+    conn.executemany("INSERT INTO messages VALUES (?, ?, ?)", rows)
+    conn.commit()
+    conn.close()
+    return root
+
+
+def test_reply_pending_while_the_model_owes_an_answer(tmp_path):
+    """A tool result writes its row and then the child thinks: that silence is not a stall."""
+    root = _roled_profile(tmp_path, [("s1", "tool", 10.0)])
+    assert reply_pending("hephaestus", "s1", root) is True
+
+
+def test_reply_not_pending_once_the_answer_lands(tmp_path):
+    root = _roled_profile(tmp_path, [("s1", "tool", 10.0), ("s1", "assistant", 20.0)])
+    assert reply_pending("hephaestus", "s1", root) is False
+
+
+def test_reply_pending_is_false_without_a_readable_store(tmp_path):
+    assert reply_pending("ghost", "s1", tmp_path / "profiles") is False
 
 
 def test_missing_profile_db_is_none(tmp_path):
