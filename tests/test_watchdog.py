@@ -368,3 +368,40 @@ def test_the_resume_brief_names_branch_sha_and_status():
     resumed = engine._resume_request(req)
     assert resumed.goal.startswith("fix x")
     assert "RESUME" in resumed.goal and "git status" in resumed.goal and "HEAD SHA" in resumed.goal
+
+
+def test_an_open_tool_call_outlives_a_long_build(tmp_path):
+    """A compile or test suite writes nothing while it runs, and that is not a hang.
+
+    The stall bound is about a child that owes nothing and says nothing; an open tool
+    call is a child that is demonstrably working. It must stay alive past the point a
+    cold cargo build reaches, or the watchdog throws away twenty minutes of compiling.
+    """
+    import sqlite3
+    import types
+
+    lifecycle = SlowLifecycle()
+    _, engine = make_engine(lifecycle, {"activity_profiles_dir": str(tmp_path)})
+
+    profile = tmp_path / "hephaestus"
+    profile.mkdir()
+    conn = sqlite3.connect(profile / "state.db")
+    conn.execute(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, tool_calls TEXT, timestamp REAL)"
+    )
+    issued = time.time() - 2_600
+    conn.execute(
+        "INSERT INTO messages (session_id, role, tool_calls, timestamp) VALUES ('s', 'assistant', ?, ?)",
+        ('[{"function": {"name": "terminal", "arguments": {"command": "cargo test"}}}]', issued),
+    )
+    conn.commit()
+    conn.close()
+
+    worker = types.SimpleNamespace(agent_name="hephaestus", activity_session="s", model="m", last_activity_at=None)
+    engine._emit_activity_transcript = lambda *a, **k: None
+
+    at = engine._activity_at(worker)
+
+    assert at is not None, "an open tool call is evidence of life, not silence"
+    idle = time.time() - at
+    assert idle < 900, f"a 2600s-old open tool call must not read as {idle:.0f}s idle"
