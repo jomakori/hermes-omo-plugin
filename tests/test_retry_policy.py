@@ -350,7 +350,11 @@ def test_a_provider_hang_is_its_own_class():
 def test_a_provider_hang_is_not_mistaken_for_a_stall():
     """The stall path resumes the same brief; a hung provider needs a different layer."""
     hang = make_worker(task="goal", status=FAILED, error="provider hang: no model response since 130s on m")
-    stall = make_worker(task="goal", status=FAILED, error="watchdog stopped it: no activity for 900s (worker_stall_seconds=900)")
+    stall = make_worker(
+        task="goal",
+        status=FAILED,
+        error="watchdog stopped it: no activity for 900s (worker_stall_seconds=900)",
+    )
     assert classify_failure(hang) != classify_failure(stall)
 
 
