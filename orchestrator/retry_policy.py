@@ -17,6 +17,9 @@ Policy table
 | PROVIDER_UNUSABLE   | next_model_retry                | 1     | same goal; chain cooldown already skips  |
 |                     |                                  |       | the benched provider (max_fallback_      |
 |                     |                                  |       | attempts is untouched)                   |
+| PROVIDER_HANG       | next_model_retry                | 1     | same goal; one hop to the next layer -    |
+|                     |                                  |       | a second hang (now on that new layer)    |
+|                     |                                  |       | escalates instead of hopping again       |
 | STALL               | resume_retry                    | 1     | same resume brief the in-walk watchdog   |
 |                     |                                  |       | already uses                             |
 | VERIFIER_MISMATCH   | reverify_only                    | 1     | never re-runs the work, only the check   |
@@ -50,12 +53,13 @@ _FAILURE_STATUSES = (FAILED, UNAUTHENTICATED, BLOCKED)
 
 TIMEOUT = "TIMEOUT"
 PROVIDER_UNUSABLE = "PROVIDER_UNUSABLE"
+PROVIDER_HANG = "PROVIDER_HANG"
 STALL = "STALL"
 VERIFIER_MISMATCH = "VERIFIER_MISMATCH"
 DEPENDENCY_BLOCKED = "DEPENDENCY_BLOCKED"
 PERMANENT = "PERMANENT"
 
-ALL_CLASSES = (TIMEOUT, PROVIDER_UNUSABLE, STALL, VERIFIER_MISMATCH, DEPENDENCY_BLOCKED, PERMANENT)
+ALL_CLASSES = (TIMEOUT, PROVIDER_UNUSABLE, PROVIDER_HANG, STALL, VERIFIER_MISMATCH, DEPENDENCY_BLOCKED, PERMANENT)
 
 # A worker whose own record still says this is live: never a terminal outcome,
 # never a retry candidate, whatever a notice elsewhere claims.
@@ -65,6 +69,8 @@ _LIVE_STATUSES = (RUNNING, PENDING)
 _TIMEOUT_PATTERN = re.compile(r"hit the \d+s timeout")
 # Matches engine._await_worker's own wording exactly (the idle watchdog).
 _STALL_PATTERN = re.compile(r"watchdog stopped it: no activity for")
+# Matches engine._await_worker's own wording exactly (the abandoned-model-call hang).
+_PROVIDER_HANG_PATTERN = re.compile(r"provider hang: no model response")
 
 
 class LiveWorkerError(RuntimeError):
@@ -95,6 +101,8 @@ def classify_failure(worker: Any) -> str:
     error = str(getattr(worker, "error", "") or "")
     if _TIMEOUT_PATTERN.search(error):
         return TIMEOUT
+    if _PROVIDER_HANG_PATTERN.search(error):
+        return PROVIDER_HANG
     if _STALL_PATTERN.search(error):
         return STALL
     if status == UNAUTHENTICATED:
@@ -191,6 +199,13 @@ class RetryPolicy:
 POLICY_TABLE: dict[str, RetryPolicy] = {
     TIMEOUT: RetryPolicy(max_retries=1, action="narrowed_retry"),
     PROVIDER_UNUSABLE: RetryPolicy(max_retries=1, action="next_model_retry"),
+    # Bounded to exactly one hop, same as PROVIDER_UNUSABLE: the first hang moves
+    # to the next layer (same goal, relying on the chain's own cooldown to skip
+    # the model that just hung); a *second* PROVIDER_HANG for the same stage key
+    # (necessarily on that new layer, since the first is now cooling down) finds
+    # attempts >= max_retries and escalates instead of hopping again, so a bad
+    # layer can never ping-pong the run forever.
+    PROVIDER_HANG: RetryPolicy(max_retries=1, action="next_model_retry"),
     STALL: RetryPolicy(max_retries=1, action="resume_retry"),
     VERIFIER_MISMATCH: RetryPolicy(max_retries=1, action="reverify_only"),
     DEPENDENCY_BLOCKED: RetryPolicy(max_retries=1, action="requeue_on_parent_success"),
@@ -392,6 +407,7 @@ __all__ = [
     "NARROW_RETRY_PREFACE",
     "PERMANENT",
     "POLICY_TABLE",
+    "PROVIDER_HANG",
     "PROVIDER_UNUSABLE",
     "RESUME_NOTE",
     "RetryCoordinator",

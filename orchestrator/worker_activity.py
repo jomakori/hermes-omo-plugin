@@ -28,6 +28,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -44,12 +45,20 @@ TOOL_CALL_OPEN_TTL_SECONDS = 1800.0
 __all__ = [
     "activity_store",
     "make_activity_provider",
+    "model_wait_abandoned",
     "profiles_root",
     "read_activity",
     "session_at_launch",
     "session_store",
     "store_candidates",
 ]
+
+# The harness's own give-up text when its wait for a model call outran its patience
+# before the provider ever answered (see orchestrator/engine.py's hop wait loop). This
+# row is written as a plain assistant message with no tool_calls, so it is
+# indistinguishable from a real (slow) answer by shape alone -- only the wording marks
+# it. Matched case-insensitively because the exact phrasing varies by harness version.
+_MODEL_WAIT_ABANDONED_PATTERN = re.compile(r"waiting for model response", re.IGNORECASE)
 
 # The argument keys that name *what* a tool call is aimed at, in the order most
 # tools use them. The first present key wins; the value is what the activity line
@@ -374,6 +383,42 @@ def reply_pending(agent: str, session_id: str, profiles_dir: Any = None, profile
     if row is None or not row[0]:
         return False
     return str(row[0]) != "assistant"
+
+
+def model_wait_abandoned(agent: str, session_id: str, profiles_dir: Any = None, profile: Any = None) -> float | None:
+    """When the session's newest row is the harness's own give-up text, else None.
+
+    The harness writes this row itself when its wait for a model call outran its
+    patience before the provider ever answered (see the ticket evidence: a plain
+    assistant row, no ``tool_calls``, body matching "waiting for model response").
+    That row is neither a live tool call (``open_tool_call_at``) nor a reply the
+    model still owes (``reply_pending``) -- it is proof the provider already hung
+    once, so the caller must not wait out the full stall bound hoping for activity
+    that this row proves already stopped. Only the newest row is checked: once a
+    worker is resumed and writes something else, that is new evidence and this
+    reads None again.
+    """
+    session = str(session_id or "").strip()
+    path = session_store(agent, session, profiles_dir, profile) if session else None
+    if path is None:
+        return None
+    try:
+        with contextlib.closing(_connect(path)) as conn:
+            row = conn.execute(
+                "SELECT role, content, tool_calls, timestamp FROM messages WHERE session_id = ? "
+                "ORDER BY timestamp DESC, rowid DESC LIMIT 1",
+                (session,),
+            ).fetchone()
+    except Exception:
+        return None
+    if row is None or row[0] != "assistant" or row[1] is None or row[2] or row[3] is None:
+        return None
+    if not _MODEL_WAIT_ABANDONED_PATTERN.search(str(row[1])):
+        return None
+    try:
+        return float(row[3])
+    except (TypeError, ValueError):
+        return None
 
 
 def _from_tool_calls(raw: Any) -> tuple[str, str] | None:

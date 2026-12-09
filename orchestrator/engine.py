@@ -1734,6 +1734,7 @@ class OmoEngine:
         total = self._timeout_seconds()
         stall = self._stall_seconds()
         hop = self._hop_seconds()
+        abandoned = self._abandoned_model_call_seconds()
         slice_seconds = self._slice_seconds()
         started = time.time()
         deadline = started + total
@@ -1757,6 +1758,16 @@ class OmoEngine:
                 worker.last_activity_at = activity
                 self._emit_activity_transcript(worker, self._config("activity_profiles_dir", None))
             idle = max(0.0, time.time() - last_activity)
+            abandoned_at = self._model_wait_abandoned_at(worker)
+            if abandoned_at is not None and abandoned > 0:
+                idle_since_abandon = max(0.0, time.time() - abandoned_at)
+                if idle_since_abandon >= abandoned:
+                    # The harness's own give-up row is proof the provider already
+                    # hung once; waiting out the full worker_stall_seconds on top
+                    # of that only adds dead time and blames "no activity" for a
+                    # cause that already has a name.
+                    model = worker.model or "the model"
+                    return None, f"provider hang: no model response since {int(idle_since_abandon)}s on {model}"
             if not saw_activity and hop > 0 and time.time() - started >= hop:
                 if store_readable is None:
                     store_readable = self._activity_store_readable(worker)
@@ -1778,6 +1789,23 @@ class OmoEngine:
             service.cancel(handle, reason=reason)
         except Exception:
             pass
+
+    def _model_wait_abandoned_at(self, worker: Worker) -> float | None:
+        """When the pinned session's newest row is the harness's own give-up text, else None.
+
+        Read-only and best-effort like `_activity_at`: no session, no store, or any
+        read error all answer None so the caller falls back to the normal stall path.
+        """
+        if not worker.activity_session:
+            return None
+        try:
+            from orchestrator import worker_activity  # noqa: PLC0415 - optional
+
+            profiles = self._config("activity_profiles_dir", None)
+            profile = self._activity_profile()
+            return worker_activity.model_wait_abandoned(worker.agent_name, worker.activity_session, profiles, profile)
+        except Exception:
+            return None
 
     def _activity_at(self, worker: Worker) -> float | None:
         """The epoch second this child last showed life, or None if unknown.
@@ -1879,6 +1907,17 @@ class OmoEngine:
         rather than sit until `worker_timeout_seconds`. Default 120s.
         """
         return float(self._config("hop_timeout_seconds", 120))
+
+    def _abandoned_model_call_seconds(self) -> float:
+        """How long the harness's own give-up row may sit before it fails the hop outright.
+
+        Shorter than `worker_stall_seconds` on purpose: a row matching
+        ``worker_activity.model_wait_abandoned`` already proves the provider hung once
+        (the harness itself gave up waiting on it) -- there is no new evidence to wait
+        for, so sitting idle for the full 900s stall bound only adds dead time and
+        blames "no activity" for a cause that already has a name. Default 120s.
+        """
+        return float(self._config("abandoned_model_call_seconds", 120))
 
     def _slice_seconds(self) -> float:
         """How often the watchdog looks at a running child."""

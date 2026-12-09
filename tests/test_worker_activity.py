@@ -14,6 +14,7 @@ import pytest
 
 from orchestrator.worker_activity import (
     make_activity_provider,
+    model_wait_abandoned,
     read_activity,
     reply_pending,
     session_at_launch,
@@ -203,3 +204,76 @@ def test_session_at_launch_ignores_sessions_older_than_the_launch(tmp_path):
     root = _profile(tmp_path, sessions=[("old", 1.0)], messages=[("old", None, None, 1.0)])
     assert session_at_launch("hephaestus", root, since=2.0) is None
     assert session_at_launch("hephaestus", root, since=0.5) == "old"
+
+
+# ── the harness's own give-up row ────────────────────────────────────────────
+#
+# When the provider stops answering, the harness eventually stops waiting and writes
+# ``Operation interrupted: waiting for model response (155.0s elapsed).`` as a plain
+# assistant row. By shape it is indistinguishable from a finished (slow) answer, so a
+# watchdog that only reads shapes waits out the whole stall bound on a run that is
+# already dead. Only the wording marks it, and only the newest row counts.
+
+GIVE_UP_TEXT = "Operation interrupted: waiting for model response (155.0s elapsed)."
+
+
+def _rich_profile(tmp_path, rows):
+    """A store with the real ``role``/``content`` columns, at the profile path."""
+    root = tmp_path / "profiles"
+    db = root / "hephaestus" / "state.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, "
+        "content TEXT, tool_calls TEXT, timestamp REAL)"
+    )
+    conn.executemany(
+        "INSERT INTO messages (session_id, role, content, tool_calls, timestamp) VALUES (?, ?, ?, ?, ?)",
+        rows,
+    )
+    conn.commit()
+    conn.close()
+    return root
+
+
+def test_the_harness_give_up_row_reads_as_an_abandoned_model_wait(tmp_path):
+    root = _rich_profile(
+        tmp_path,
+        [
+            ("s", "assistant", None, json.dumps([{"function": {"name": "read_file", "arguments": {}}}]), 10.0),
+            ("s", "tool", '{"output": "ok"}', None, 11.0),
+            ("s", "assistant", GIVE_UP_TEXT, None, 42.0),
+        ],
+    )
+    assert model_wait_abandoned("hephaestus", "s", root) == 42.0
+
+
+def test_a_finished_answer_is_not_an_abandoned_model_wait(tmp_path):
+    root = _rich_profile(tmp_path, [("s", "assistant", "Here is the fix, applied and tested.", None, 42.0)])
+    assert model_wait_abandoned("hephaestus", "s", root) is None
+
+
+def test_an_open_tool_call_is_not_an_abandoned_model_wait(tmp_path):
+    calls = json.dumps([{"function": {"name": "terminal", "arguments": {"command": "cargo test"}}}])
+    root = _rich_profile(tmp_path, [("s", "assistant", GIVE_UP_TEXT, calls, 42.0)])
+    assert model_wait_abandoned("hephaestus", "s", root) is None, (
+        "a row that carries a tool call is an open call, which has its own TTL"
+    )
+
+
+def test_an_older_give_up_row_is_forgotten_once_the_child_writes_again(tmp_path):
+    root = _rich_profile(
+        tmp_path,
+        [
+            ("s", "assistant", GIVE_UP_TEXT, None, 20.0),
+            ("s", "tool", '{"output": "ok"}', None, 30.0),
+        ],
+    )
+    assert model_wait_abandoned("hephaestus", "s", root) is None, (
+        "only the newest row counts: work after the give-up row is new evidence"
+    )
+
+
+def test_an_unknown_session_is_not_an_abandoned_model_wait(tmp_path):
+    root = _rich_profile(tmp_path, [("s", "assistant", GIVE_UP_TEXT, None, 20.0)])
+    assert model_wait_abandoned("hephaestus", "other", root) is None
