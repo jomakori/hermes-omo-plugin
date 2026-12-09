@@ -127,6 +127,21 @@ class StatusNotifier:
             return
         self._tracker.adopt(run_key, message_id)
 
+    def settle_inherited(self, run_key: str, message_id: str, events: list[tuple[str, dict[str, Any]]]) -> None:
+        """Repaint and unpin one message a previous process left behind.
+
+        Once per inherited run at start. The edit lands on the message the run
+        already owns and carries its single pin release, so the struct stops
+        saying 🔁 and stops holding a pin. A message that is already gone (404 /
+        unknown) is a finished cleanup: the failed edit drops the recorded id and
+        nothing is posted in its place — a restart that inherited twenty-five
+        stale pins must not answer with twenty-five new pings.
+        """
+        self.adopt(run_key, message_id)
+        action = self._tracker.settle(run_key, events)
+        if action is not None:
+            self._deliver(action)
+
     def stop(self, timeout: float = 2.0) -> None:
         # The sentinel drains: the loop processes every queued event before the
         # None, so a final edit enqueued at shutdown is delivered rather than
@@ -230,6 +245,9 @@ class StatusNotifier:
                 # forget the id so the next transition posts a fresh one.
                 self._tracker.note_message_id(action.run_key, None)
                 self._record(action.run_key, None)
+                # Its pin died with it. Keeping the record would leave the oldest-
+                # pin eviction chasing an id nobody can unpin.
+                self._clear_pin(action.run_key, str(action.message_id))
             if action.unpin:
                 # Unpin regardless of the edit's fate: the run ended successfully,
                 # so the pin should not outlive it even if the final edit was lost.

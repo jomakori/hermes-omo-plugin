@@ -285,6 +285,12 @@ class OmoEngine:
         # The live status notifier, attached by the plugin entry point. Optional:
         # every progress emit is a no-op without it.
         self._status: Any = None
+        # What the start-of-process reconcile settled, kept until a notifier is
+        # attached: registration happens before the plugin hands one over, and a
+        # sweep with no notifier has no message to edit. `_swept_runs` makes the
+        # late sweep idempotent (a second attach settles nothing twice).
+        self._inherited_settled: list[tuple[Worker, str]] = []
+        self._swept_runs: set[str] = set()
         # The live transcript writer per run (orchestrator.live_transcript), keyed
         # by run_id. A cached ``None`` is a valid value -- a run whose writer could
         # not be built -- so every lookup below checks membership rather than
@@ -386,10 +392,15 @@ class OmoEngine:
             return
         self._restored = True
         loaded = self._store.load()
+        # Adopt the persisted ids before the reconcile pass speaks: it emits
+        # `worker_interrupted` for exactly these runs, and an event whose message
+        # id the tracker does not know has no struct to edit.
+        self._adopt_status_messages(loaded)
         # Reconcile before adoption and before anything reads `self.runs`: `status`,
         # the live status message and any later dispatch all answer from that dict,
         # so a dead row must already read INTERRUPTED by the time they see it.
         newly_interrupted = self._reconcile_orphans(loaded)
+        self._inherited_settled = list(newly_interrupted)
         self._arm_reconcile_timer()
         adopted = {run_id: run for run_id, run in loaded.items() if run_id not in self.runs}
         if not adopted:
@@ -402,10 +413,13 @@ class OmoEngine:
         # After the adopted runs are actually in `self.runs` and on disk: a
         # self-patch dispatch calls back into `self.dispatch`, which persists its
         # own new run, and that write must not race the adoption write above.
-        for worker in newly_interrupted:
+        for worker, _cause in newly_interrupted:
             self._maybe_dispatch_self_patch(worker)
+        # Last, once: repaint and unpin the messages this process inherited. It has
+        # to follow the adoption — the route the delivery resolves off `self.runs`.
+        self._settle_inherited_status(newly_interrupted)
 
-    def _reconcile_orphans(self, loaded: dict[str, Run]) -> list[Worker]:
+    def _reconcile_orphans(self, loaded: dict[str, Run]) -> list[tuple[Worker, str]]:
         """Settle the records this process is not executing, once, at start.
 
         Issue #59: a row could still read RUNNING hours after the process executing
@@ -418,9 +432,10 @@ class OmoEngine:
         process that keeps writing them right up to its last breath, so a fresh one
         proves nothing about whether anyone is still there.
 
-        Returns the settled workers, for the callers that do something with them.
+        Returns the settled workers with the cause each was settled under, so the
+        callers can do the rest: self-patch dispatch, and the message sweep.
         """
-        settled: list[Worker] = []
+        settled: list[tuple[Worker, str]] = []
         for run_id, run in loaded.items():
             if run_id in self.runs:
                 continue
@@ -433,12 +448,13 @@ class OmoEngine:
                 # wrote nothing since. With no session holding it, that process is
                 # gone, so the record says so instead of keeping the dispatch slot.
                 was_running = worker.status == RUNNING
+                cause = ORPHANED_CAUSE if was_running else INTERRUPTED_CAUSE
                 worker.status = INTERRUPTED
                 worker.error = _orphaned_error(worker) if was_running else INTERRUPTED_ERROR
                 worker.crash_reason = crash_reason_for(worker.error)
                 worker.finished_at = worker.finished_at or time.time()
                 run.recovered = True
-                settled.append(worker)
+                settled.append((worker, cause))
                 # Name the interruption on the live message too, so a restart that
                 # re-attaches to the same message renders ⚠️ rather than leaving a
                 # stuck 🔁 (best-effort: a host with no listener just drops it).
@@ -446,10 +462,49 @@ class OmoEngine:
                     "worker_interrupted",
                     {
                         **self._worker_event(run, worker),
-                        "cause": ORPHANED_CAUSE if was_running else INTERRUPTED_CAUSE,
+                        "cause": cause,
                     },
                 )
         return settled
+
+    def _settle_inherited_status(self, settled: list[tuple[Worker, str]]) -> None:
+        """Repaint and unpin the messages of the runs this process inherited.
+
+        The start-of-process pass has just settled these workers: no live session
+        holds their runs, so nothing in this process is executing them — the same
+        liveness rule `_reconcile_orphans` applies, never a stored field. The
+        message the previous process pinned is still on screen, still showing 🔁
+        and still pinned, and its process never got to finish it.
+
+        The sweep edits what already exists: one settling edit per run naming the
+        interruption, then one unpin. It posts nothing — a restart that inherited
+        twenty-five rows would otherwise answer with twenty-five new pings, which
+        is worse than the pins. A run with no recorded id never had a message, so
+        there is nothing to repaint.
+        """
+        notifier = self._status
+        if notifier is None or not settled:
+            return
+        by_run: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for worker, cause in settled:
+            run = self.runs.get(worker.run_id)
+            if run is None or not getattr(run, "status_message_id", None):
+                continue
+            if run.run_id in self._swept_runs:
+                continue
+            by_run.setdefault(run.run_id, []).append(
+                ("worker_interrupted", {**self._worker_event(run, worker), "cause": cause})
+            )
+        for run_id, events in by_run.items():
+            run = self.runs[run_id]
+            if session.run_is_held(run_id) or session.session_is_held(run.session_id):
+                continue
+            try:
+                notifier.settle_inherited(run_id, str(run.status_message_id), events)
+            except Exception:  # noqa: BLE001 - status is a courtesy, never a gate
+                logger.debug("OMO inherited-pin sweep failed for %s", run_id, exc_info=True)
+            else:
+                self._swept_runs.add(run_id)
 
     def _reconcile_tick(self) -> None:
         """Settle whatever died since the last pass, then make that answer the one on disk.
@@ -466,10 +521,14 @@ class OmoEngine:
             return
         adopted = {run_id: run for run_id, run in loaded.items() if run_id not in self.runs}
         self.runs.update(adopted)
+        # Runs found on disk after registration get their message ids now: the
+        # tracker must edit the struct the previous process posted, not post again.
+        self._adopt_status_messages(adopted)
         with self._persist_lock:
             self._store.save(dict(self.runs))
-        for worker in newly_interrupted:
+        for worker, _cause in newly_interrupted:
             self._maybe_dispatch_self_patch(worker)
+        self._settle_inherited_status(newly_interrupted)
 
     def _reconcile_loop(self, stop: threading.Event, seconds: float) -> None:
         while not stop.wait(seconds):
@@ -986,6 +1045,35 @@ class OmoEngine:
     def set_status_notifier(self, notifier: Any) -> None:
         """Attach the live status notifier; every progress emit drives it."""
         self._status = notifier
+        # A run already in this process still owns the message the tracker must
+        # edit rather than duplicate.
+        self._adopt_status_messages(self.runs)
+        # And a run the start-of-process reconcile settled before this notifier
+        # existed still owes its repaint and its unpin: the sweep is deferred
+        # until there is something to deliver it to.
+        self._settle_inherited_status(self._inherited_settled)
+
+    def _adopt_status_messages(self, runs: dict[str, Run]) -> None:
+        """Teach the live tracker the persisted message ids of these runs.
+
+        Registration alone cannot do this: `engine.runs` is empty when a plugin
+        is registered, because the record is loaded lazily by `_restore()`. So
+        every place that puts runs into `self.runs` — the restore, the periodic
+        reconcile, an attach after the fact — adopts their ids here. A tracker
+        that does not know the id of a message has nothing to edit, and the
+        pre-restart struct would stay frozen on screen for good.
+        """
+        notifier = self._status
+        if notifier is None:
+            return
+        for run_id, run in runs.items():
+            message_id = getattr(run, "status_message_id", None)
+            if not message_id:
+                continue
+            try:
+                notifier.adopt(run_id, message_id)
+            except Exception:  # noqa: BLE001 - status is a courtesy, never a gate
+                logger.debug("OMO status id adopt failed for %s", run_id, exc_info=True)
 
     # ── live transcript ───────────────────────────────────────────────
     def _open_transcript(self, run: Run, *, title: str | None = None) -> None:
