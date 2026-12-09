@@ -16,6 +16,7 @@ from orchestrator.models import BLOCKED, FAILED, PENDING, RUNNING, SUCCEEDED, UN
 from orchestrator.retry_policy import (
     DEPENDENCY_BLOCKED,
     PERMANENT,
+    PROVIDER_HANG,
     PROVIDER_UNUSABLE,
     RESUME_NOTE,
     STALL,
@@ -95,7 +96,6 @@ def test_narrow_goal_is_never_byte_identical_even_for_a_tiny_goal():
 
 
 # ── PROVIDER_UNUSABLE: one retry, same goal, relies on chain cooldown ──────
-
 
 def test_provider_unusable_retries_once_on_same_goal():
     worker = make_worker(
@@ -335,3 +335,50 @@ def test_backoff_is_injected_and_never_a_real_sleep():
 
     assert backoffs == [0]
     assert sleeps == [7.5]  # the coordinator's own fake delay, never time.sleep
+
+
+# ── PROVIDER_HANG: one hop to the next layer, a second hang escalates ──────
+
+
+def test_a_provider_hang_is_its_own_class():
+    worker = make_worker(
+        task="goal", status=FAILED, error="provider hang: no model response since 130s on claude-sonnet-5"
+    )
+    assert classify_failure(worker) == PROVIDER_HANG
+
+
+def test_a_provider_hang_is_not_mistaken_for_a_stall():
+    """The stall path resumes the same brief; a hung provider needs a different layer."""
+    hang = make_worker(task="goal", status=FAILED, error="provider hang: no model response since 130s on m")
+    stall = make_worker(task="goal", status=FAILED, error="watchdog stopped it: no activity for 900s (worker_stall_seconds=900)")
+    assert classify_failure(hang) != classify_failure(stall)
+
+
+def test_a_provider_hang_reruns_the_same_goal_once():
+    worker = make_worker(
+        task="goal", status=FAILED, error="provider hang: no model response since 130s on claude-sonnet-5"
+    )
+    run = make_run()
+    coordinator, dispatch = make_coordinator()
+
+    result = coordinator.evaluate(run, worker)
+
+    assert result is None
+    assert len(dispatch.calls) == 1
+    assert dispatch.calls[0]["goal"] == "goal", "a hung provider is not the goal's fault: no narrowing"
+    assert worker.failure_class == PROVIDER_HANG
+
+
+def test_a_second_provider_hang_escalates_instead_of_hopping_again():
+    worker = make_worker(
+        task="goal", status=FAILED, error="provider hang: no model response since 130s on claude-sonnet-5"
+    )
+    run = make_run()
+    coordinator, dispatch = make_coordinator()
+
+    coordinator.evaluate(run, worker)  # the one allowed hop
+    second = coordinator.evaluate(run, worker)
+
+    assert second is not None
+    assert second["class"] == PROVIDER_HANG
+    assert len(dispatch.calls) == 1, "a second hang must not hop again: two bad layers would ping-pong"

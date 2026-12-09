@@ -405,3 +405,84 @@ def test_an_open_tool_call_outlives_a_long_build(tmp_path):
     assert at is not None, "an open tool call is evidence of life, not silence"
     idle = time.time() - at
     assert idle < 900, f"a 2600s-old open tool call must not read as {idle:.0f}s idle"
+
+
+# ── the harness's own give-up row fails the worker fast ──────────────────────
+#
+# Evidence: a worker whose model call hung wrote
+# ``Operation interrupted: waiting for model response (155.0s elapsed).``, then sat
+# idle until the 900s stall bound and died with a reason that blamed "no activity".
+# The give-up row is proof the provider already hung, so it must be named as such.
+
+GIVE_UP_TEXT = "Operation interrupted: waiting for model response (155.0s elapsed)."
+
+
+def _give_up_store(tmp_path, age_seconds):
+    """A profile store whose newest row is the harness's give-up text."""
+    import sqlite3
+
+    profile = tmp_path / "hephaestus"
+    profile.mkdir()
+    conn = sqlite3.connect(profile / "state.db")
+    conn.execute(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, "
+        "content TEXT, tool_calls TEXT, timestamp REAL)"
+    )
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, tool_calls, timestamp) VALUES ('s', 'assistant', ?, NULL, ?)",
+        (GIVE_UP_TEXT, time.time() - age_seconds),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_a_hung_model_call_fails_fast_and_names_the_provider(tmp_path):
+    """A give-up row past its bound is a verdict, and it must arrive quickly."""
+    lifecycle = SlowLifecycle(slices=10_000)
+    _, engine = make_engine(
+        lifecycle,
+        {"worker_stall_seconds": 900, "worker_timeout_seconds": 900, "abandoned_model_call_seconds": 120},
+    )
+    engine._activity_at = lambda worker: None  # nothing else is claiming liveness
+    engine._model_wait_abandoned_at = lambda worker: time.time() - 200
+    engine._emit_activity_transcript = lambda *a, **k: None
+
+    started = time.time()
+    out = engine.dispatch(goal="scan the repo", target="explore")
+    elapsed = time.time() - started
+
+    assert out["status"] == "failed"
+    assert "provider hang" in out["error"], out["error"]
+    assert "waiting for model response" not in out["error"], "the reason names the cause, not the harness text"
+    assert elapsed < 5, f"waited {elapsed:.1f}s for the 900s stall bound on an already-hung provider"
+    assert "no activity" not in out["error"]
+
+
+def test_a_give_up_row_younger_than_its_bound_does_not_fail_the_worker(tmp_path):
+    lifecycle = SlowLifecycle(slices=3)
+    _, engine = make_engine(
+        lifecycle,
+        {"worker_stall_seconds": 900, "worker_timeout_seconds": 5, "abandoned_model_call_seconds": 600},
+    )
+    engine._activity_at = lambda worker: None
+    engine._model_wait_abandoned_at = lambda worker: time.time() - 5
+    engine._emit_activity_transcript = lambda *a, **k: None
+
+    out = engine.dispatch(goal="scan the repo", target="explore")
+
+    assert "provider hang" not in (out.get("error") or ""), "a row inside the bound is not yet a verdict"
+
+
+def test_the_give_up_reader_speaks_the_real_store(tmp_path):
+    """The detector reads the harness's own wording out of the host sqlite, not a stub."""
+    import types
+
+    _, engine = make_engine(SlowLifecycle(), {"activity_profiles_dir": str(tmp_path)})
+    _give_up_store(tmp_path, age_seconds=200)
+
+    worker = types.SimpleNamespace(agent_name="hephaestus", activity_session="s", model="m")
+
+    at = engine._model_wait_abandoned_at(worker)
+
+    assert at is not None, "the give-up row is on disk and must be read"
+    assert 190 < time.time() - at < 260
