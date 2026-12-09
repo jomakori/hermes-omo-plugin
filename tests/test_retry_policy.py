@@ -97,6 +97,7 @@ def test_narrow_goal_is_never_byte_identical_even_for_a_tiny_goal():
 
 # ── PROVIDER_UNUSABLE: one retry, same goal, relies on chain cooldown ──────
 
+
 def test_provider_unusable_retries_once_on_same_goal():
     worker = make_worker(
         task="goal",

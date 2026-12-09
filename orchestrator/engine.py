@@ -1803,9 +1803,7 @@ class OmoEngine:
 
             profiles = self._config("activity_profiles_dir", None)
             profile = self._activity_profile()
-            return worker_activity.model_wait_abandoned(
-                worker.agent_name, worker.activity_session, profiles, profile
-            )
+            return worker_activity.model_wait_abandoned(worker.agent_name, worker.activity_session, profiles, profile)
         except Exception:
             return None
 
