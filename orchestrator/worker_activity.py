@@ -35,7 +35,11 @@ from typing import Any
 from orchestrator.status_message import render_activity
 
 # A tool call still awaiting its result is alive for this long after it began.
-TOOL_CALL_OPEN_TTL_SECONDS = 900.0
+# Matches the hard timeout: a compile or test suite may legitimately run for many
+# minutes writing nothing, and killing it there wastes the work the child did. The
+# bound that matters is ``worker_timeout_seconds``; this only catches a call that
+# never returns at all.
+TOOL_CALL_OPEN_TTL_SECONDS = 1800.0
 
 __all__ = [
     "activity_store",

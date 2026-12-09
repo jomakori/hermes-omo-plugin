@@ -1803,7 +1803,9 @@ class OmoEngine:
             last = worker_activity.last_message_at(worker.agent_name, worker.activity_session, profiles, profile)
             opened = worker_activity.open_tool_call_at(worker.agent_name, worker.activity_session, profiles, profile)
             if opened is not None:
-                alive_until = opened + worker_activity.TOOL_CALL_OPEN_TTL_SECONDS
+                alive_until = opened + float(
+                    self._config("tool_call_open_ttl_seconds", worker_activity.TOOL_CALL_OPEN_TTL_SECONDS)
+                )
                 last = alive_until if last is None else max(last, alive_until)
             if worker_activity.reply_pending(worker.agent_name, worker.activity_session, profiles, profile):
                 now = time.time()
