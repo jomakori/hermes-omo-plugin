@@ -315,7 +315,13 @@ class StatusTracker:
             # re-rendered after its initial snapshot. The render itself reports
             # a long-stalled pending block honestly (see `_render`'s `waiting`
             # field), so the text actually changes and clears the dedupe.
-            due_heartbeat = state.message_id and (now - state.heartbeat_at) >= self.heartbeat_interval
+            #
+            # Only for a state that knows something: an adopted id whose run this
+            # process has heard no event about has no struct to re-render, and an
+            # empty one would replace the message the previous process left. The
+            # heartbeat waits for the first real event instead.
+            has_content = bool(state.blocks) or bool(state.coordinator_agent)
+            due_heartbeat = state.message_id and has_content and (now - state.heartbeat_at) >= self.heartbeat_interval
             if due_heartbeat:
                 state.heartbeat_at = now
             if rotated or state.pending or due_retry or due_heartbeat:
@@ -346,12 +352,47 @@ class StatusTracker:
         """
         if not message_id:
             return
-        state = self._runs.get(run_key)
-        if state is None:
-            state = _RunState(run_key=run_key)
-            self._runs[run_key] = state
+        state = self._state_for(run_key)
         state.message_id = message_id
         state.last_move_at = self._clock()
+
+    def settle(self, run_key: str, events: list[tuple[str, dict[str, Any]]]) -> Action | None:
+        """Fold settling events into an inherited run, then release it in place.
+
+        The message was placed by the process that ran the work, so this is an
+        edit on that message — never a post and never a move: a move posts a
+        second struct, and a run nobody executes any more does not get one.
+        `apply()` cannot be reused here: a fan-out run whose other worker is
+        still unfinished is not terminal, so the move cadence would fire and a
+        restart would answer every stale pin with a fresh ping.
+
+        The state is marked terminal — nothing in this process will tick it
+        again — and it carries the one pin release the run is owed. No message
+        id means there is nothing to repaint (the previous process never posted,
+        or a failed edit already dropped the id), so nothing is returned.
+        """
+        state = self._state_for(run_key)
+        if not state.message_id:
+            return None
+        now = self._clock()
+        for event, payload in events:
+            if not state.process and payload.get("goal"):
+                state.process = str(payload.get("goal") or "").strip()
+            self._reduce(state, str(event), payload, now)
+        state.terminal = True
+        if state.ended_at is None:
+            state.ended_at = now
+        if not state.unpinned:
+            state.unpinned = True
+            state.unpin_pending = True
+        action = self._maybe_emit(state, now, force=True)
+        if state.unpin_pending:
+            state.unpin_pending = False
+            if action is None:
+                action = Action("unpin", state.run_key, "", state.message_id)
+            else:
+                action.unpin = True
+        return action
 
     # ── state construction ────────────────────────────────────────────
     def _state_for(self, run_key: str) -> _RunState:
