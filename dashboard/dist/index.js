@@ -123,7 +123,19 @@
       { className: "omo-worker" },
       h("span", {}, w.agent),
       h("span", {}, w.status),
-      h("span", {}, (w.last_tool ? w.last_tool + " · " : "") + timeAgo(w.last_activity_at))
+      h("span", {}, (w.last_tool ? w.last_tool + " · " : "") + timeAgo(w.last_activity_at)),
+      w.session_id
+        ? h(
+            "a",
+            {
+              href: "/chat?resume=" + encodeURIComponent(w.session_id),
+              target: "_blank",
+              rel: "noopener",
+              title: "Open this worker's session",
+            },
+            w.session_id.slice(0, 8)
+          )
+        : null
     );
   }
 
