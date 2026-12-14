@@ -130,3 +130,24 @@ def test_orchestrator_import_failure_is_503(api, monkeypatch):
 
     assert response.status_code == 503
     assert "orchestrator unavailable" in response.json()["detail"]
+
+
+def test_worker_row_carries_the_activity_session_for_deep_links(api):
+    """The row links to /chat?resume=<session>; the API has to give it the id."""
+    worker = models.Worker(
+        run_id="omo_seed",
+        agent_name="hephaestus",
+        task="build the widget",
+        chain=("claude",),
+        status=models.RUNNING,
+        task_id="t1",
+        started_at=100.0,
+        activity_session="20261214_120000_abc123",
+    )
+    run = models.Run(run_id="omo_seed", goal="build the widget", workers=[worker], created_at=200.0)
+    api["store_path"].parent.mkdir(parents=True, exist_ok=True)
+    store.RunStore(path=api["store_path"]).save({"omo_seed": run})
+
+    body = api["client"].get("/api/plugins/omo/runs/omo_seed").json()
+
+    assert body["workers"][0]["session_id"] == "20261214_120000_abc123"

@@ -112,6 +112,9 @@ def _worker_row(worker: Any) -> dict[str, Any]:
         "status": getattr(worker, "status", "") or "",
         "last_activity_at": getattr(worker, "last_activity_at", 0.0) or 0.0,
         "last_tool": _last_tool(worker),
+        # The worker's own Hermes session, so the row can link to /chat?resume=.
+        # Empty while the worker is still being launched; the UI omits the link.
+        "session_id": getattr(worker, "activity_session", "") or "",
     }
 
 
