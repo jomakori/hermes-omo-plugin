@@ -40,6 +40,9 @@ def bind_session(monkeypatch, session_id):
 
 def unbind_session(monkeypatch):
     monkeypatch.setitem(sys.modules, "gateway.session_context", None)
+    # A dead process holds nothing: drop any in-process run hold the seed left.
+    with session._HELD_LOCK:
+        session._HELD_RUNS.clear()
 
 
 @dataclasses.dataclass
