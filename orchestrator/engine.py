@@ -303,6 +303,13 @@ class OmoEngine:
         # The status last written per worker, so a heartbeat repeat of a status
         # already announced (same worker, same RUNNING) is not written again.
         self._last_status: dict[str, str] = {}
+        # Orphaned workers whose self-patch dispatch was deferred out of
+        # `_restore()` (see its docstring): queued here, drained by a
+        # background thread so a cold-boot backlog never blocks register().
+        # Must exist before `_restore()` runs below -- it appends to these.
+        self._deferred_self_patch_workers: list[Worker] = []
+        self._deferred_patch_runs: set[str] = set()
+        self._deferred_patch_lock = threading.Lock()
         # Adopt the record now, so the first caller after a restart is answered from
         # it rather than from an empty registry.
         self._restore()
@@ -391,6 +398,7 @@ class OmoEngine:
         if self._restored or self._store is None:
             return
         self._restored = True
+        started = time.monotonic()
         loaded = self._store.load()
         # Adopt the persisted ids before the reconcile pass speaks: it emits
         # `worker_interrupted` for exactly these runs, and an event whose message
@@ -403,21 +411,32 @@ class OmoEngine:
         self._inherited_settled = list(newly_interrupted)
         self._arm_reconcile_timer()
         adopted = {run_id: run for run_id, run in loaded.items() if run_id not in self.runs}
-        if not adopted:
-            return
-        self.runs.update(adopted)
-        # Write the downgrade back: the record must not keep claiming a process that
-        # is gone, and a second reader must not have to rediscover it.
-        with self._persist_lock:
-            self._store.save(dict(self.runs))
-        # After the adopted runs are actually in `self.runs` and on disk: a
-        # self-patch dispatch calls back into `self.dispatch`, which persists its
-        # own new run, and that write must not race the adoption write above.
+        if adopted:
+            self.runs.update(adopted)
+            # Write the downgrade back: the record must not keep claiming a
+            # process that is gone, and a second reader must not have to
+            # rediscover it.
+            with self._persist_lock:
+                self._store.save(dict(self.runs))
+        # A self-patch dispatch calls back into `self.dispatch` -- chain
+        # resolution, a provider round trip, persistence of its own new run --
+        # and `_restore()` runs inline in the constructor `register()` calls.
+        # Doing that dispatch here, once per orphaned run, is what blocked
+        # registration past the gateway's load timeout with a double-digit
+        # INTERRUPTED backlog. Queue it instead: `_spawn_deferred_self_patch_
+        # dispatch` (driven from `set_status_notifier`, once the gateway is
+        # actually serving) fires it off this thread entirely.
         for worker, _cause in newly_interrupted:
-            self._maybe_dispatch_self_patch(worker)
+            self._deferred_self_patch_workers.append(worker)
+            self._deferred_patch_runs.add(worker.run_id)
         # Last, once: repaint and unpin the messages this process inherited. It has
         # to follow the adoption — the route the delivery resolves off `self.runs`.
         self._settle_inherited_status(newly_interrupted)
+        logger.info(
+            "omo: restore completed in %.3fs; %d orphaned worker(s) queued for deferred self-patch",
+            time.monotonic() - started,
+            len(newly_interrupted),
+        )
 
     def _reconcile_orphans(self, loaded: dict[str, Run]) -> list[tuple[Worker, str]]:
         """Settle the records this process is not executing, once, at start.
@@ -1052,6 +1071,11 @@ class OmoEngine:
         # existed still owes its repaint and its unpin: the sweep is deferred
         # until there is something to deliver it to.
         self._settle_inherited_status(self._inherited_settled)
+        # `register()` calls this synchronously before it returns, so the
+        # self-patch backlog `_restore()` queued must drain off this thread,
+        # not on it -- that inline call is exactly what used to block
+        # registration (see `_spawn_deferred_self_patch_dispatch`'s docstring).
+        self._spawn_deferred_self_patch_dispatch()
 
     def _adopt_status_messages(self, runs: dict[str, Run]) -> None:
         """Teach the live tracker the persisted message ids of these runs.
@@ -2115,6 +2139,49 @@ class OmoEngine:
             )
         except Exception:
             return
+
+    def _spawn_deferred_self_patch_dispatch(self) -> None:
+        """Drain the self-patch backlog `_restore()` queued, off this thread.
+
+        `set_status_notifier()` runs synchronously inside `register()` -- calling
+        the dispatch loop directly from here would just move the block from
+        `_restore()` to here, which defeats the whole point. A daemon thread
+        does the actual dispatching instead, so `register()` returns the moment
+        this call does.
+        """
+        if not self._deferred_self_patch_workers:
+            return
+        threading.Thread(
+            target=self._drain_deferred_self_patch_queue,
+            name="omo-deferred-self-patch",
+            daemon=True,
+        ).start()
+
+    def _drain_deferred_self_patch_queue(self) -> None:
+        """Dispatch every queued self-patch once, then empty the queue.
+
+        `_deferred_patch_lock` makes the claim-and-clear atomic: a second
+        drain (another `set_status_notifier()` call on reload, or a race with
+        this same thread) finds nothing left to dispatch, so a worker is never
+        dispatched twice no matter how many times the trigger fires.
+        """
+        with self._deferred_patch_lock:
+            if not self._deferred_self_patch_workers:
+                return
+            workers = list(self._deferred_self_patch_workers)
+            self._deferred_self_patch_workers.clear()
+            self._deferred_patch_runs.clear()
+        dispatched = 0
+        for worker in workers:
+            try:
+                self._maybe_dispatch_self_patch(worker)
+            except Exception:  # noqa: BLE001 - one bad worker must not drop the rest
+                continue
+            dispatched += 1
+        logger.info(
+            "omo: dispatched %d deferred self-patch diagnostic(s) after gateway startup",
+            dispatched,
+        )
 
     def _get_retry_coordinator(self) -> RetryCoordinator:
         """The bounded auto-retry coordinator, built once and wired to this engine.
