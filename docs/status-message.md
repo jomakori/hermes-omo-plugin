@@ -61,7 +61,7 @@ Delivery is best-effort by contract: a failed post, move or edit never fails the
 
 ## Pinning
 
-With `status_pin_message` on, the message is pinned as soon as it is posted and **unpinned exactly once** — the moment the run reaches a terminal state in which every worker succeeded. Any other outcome leaves it pinned: failed, blocked, cancelled, interrupted, still running, or a fan-out where one worker succeeded and another did not. A move pins the fresh copy and releases the previous one. The pinned id is persisted (`status_pinned_id`), and a latch makes release idempotent.
+With `status_pin_message` on, the message is pinned as soon as it is posted and **unpinned exactly once** — the moment the run reaches any terminal outcome: success, failure, cancellation, interruption, block or stall. An active run keeps its pin. A move pins the fresh copy and releases the previous one. The pinned id is persisted (`status_pinned_id`), a latch makes release idempotent, and the bookkeeping is cleared on release (including for runs a restart finds already terminal and still pinned).
 
 Three limits, stated plainly:
 
@@ -69,7 +69,7 @@ Three limits, stated plainly:
 - **Discord only.** It reaches the message through `channel.get_partial_message(id)` and the client's `pin`/`unpin`. Anything else degrades to a logged no-op.
 - **A private coupling.** The adapter exposes no public client, so the transport uses its private `_client` attribute. If the host renames it, pinning fails safe and posting keeps working.
 
-Discord caps a channel at 50 pins (error `30001`). On a cap refusal, the oldest pin this plugin owns is released and the pin retried exactly once; with no pin of ours to release, the pin is simply not taken.
+Discord caps a channel at 50 pins (error `30001`). On a cap refusal, the oldest pin this plugin owns is released and the pin retried exactly once; with no pin of ours to release, the pin is simply not taken. Terminal runs drop their pin bookkeeping even when the platform refuses the unpin, so they never linger as oldest-pin candidates.
 
 ## Events
 

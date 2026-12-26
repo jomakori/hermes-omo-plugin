@@ -22,7 +22,7 @@ from omo_tools.omo_tool import OMO_SCHEMA, make_omo_handler
 from orchestrator import session
 from orchestrator.chains import ChainResolver
 from orchestrator.engine import OmoEngine
-from orchestrator.models import CANCELLED, RUNNING, Run
+from orchestrator.models import CANCELLED, QUEUED, Run
 from orchestrator.store import RunStore
 
 
@@ -292,7 +292,7 @@ def test_cancel_of_a_foreign_run_is_refused_until_opted_in(tmp_path, monkeypatch
     bind_session(monkeypatch, "ses_beta")
     theirs = engine.dispatch(goal="theirs", target="explore", background=True)
     worker = engine.runs[theirs["run_id"]].workers[0]
-    assert worker.status == RUNNING
+    assert worker.status == QUEUED
 
     bind_session(monkeypatch, "ses_alpha")
     refused = engine.cancel(theirs["run_id"])
@@ -301,7 +301,7 @@ def test_cancel_of_a_foreign_run_is_refused_until_opted_in(tmp_path, monkeypatch
     assert "ses_alpha" in refused["error"]
     assert "all_sessions=true" in refused["error"]
     # Nothing was cancelled, and nothing was marked for cancellation.
-    assert worker.status == RUNNING
+    assert worker.status == QUEUED
     assert worker.cancel_requested is False
 
     allowed = engine.cancel(theirs["run_id"], all_sessions=True)

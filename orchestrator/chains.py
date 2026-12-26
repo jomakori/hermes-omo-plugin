@@ -527,6 +527,16 @@ def classify_failure_reason(*, status: int | None = None, error_type: str | None
     return HOP_REASON_SEMANTIC
 
 
+# A hard worker timeout matches the engine's own wording in both the walk
+# guard (which must not stall-resume it) and retry classification.
+_WORKER_TIMEOUT_PATTERN = re.compile(r"hit the \d+s timeout")
+
+
+def worker_timed_out(message: str | None) -> bool:
+    """True when the failure is the hard worker timeout, not a stall."""
+    return bool(_WORKER_TIMEOUT_PATTERN.search(message or ""))
+
+
 def client_disconnected(message: str | None) -> bool:
     """True when the failure says the client that wanted the answer has gone away.
 

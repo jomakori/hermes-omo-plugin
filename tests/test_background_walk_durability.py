@@ -93,10 +93,10 @@ def _dispatch_on_a_discarded_loop(engine):
 
 def _wait_until_settled(engine, run_id, seconds=5.0):
     deadline = time.time() + seconds
-    status = "RUNNING"
+    status = "QUEUED"
     while time.time() < deadline:
         status = engine.status(run_id)["workers"][0]["status"]
-        if status != "RUNNING":
+        if status not in ("RUNNING", "QUEUED", "PENDING", "RETRYING"):
             break
         time.sleep(0.01)
     return status
@@ -126,7 +126,7 @@ def test_a_background_walk_outlives_the_transient_tool_loop(live_dir):
     engine.chains = ChainResolver({})
 
     out = _dispatch_on_a_discarded_loop(engine)
-    assert out["status"] == "running"
+    assert out["status"] == "queued"
 
     assert _wait_until_settled(engine, out["run_id"]) == "SUCCEEDED"
     assert lifecycle.launches == ["qwen3.6-35b-local"]

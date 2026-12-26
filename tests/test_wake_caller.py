@@ -25,7 +25,7 @@ from orchestrator import session
 from orchestrator.chains import ChainResolver
 from orchestrator.engine import OmoEngine
 from orchestrator.graph import TaskGraph
-from orchestrator.models import CANCELLED, FAILED, RUNNING, SUCCEEDED, UNFINISHED, Run
+from orchestrator.models import CANCELLED, FAILED, QUEUED, RUNNING, SUCCEEDED, UNFINISHED, Run
 from orchestrator.store import RunStore
 
 
@@ -316,10 +316,10 @@ def test_a_worker_that_is_still_running_is_not_announced(tmp_path, monkeypatch):
     ctx, engine = make_engine(path)
     out = engine.dispatch(goal="scan the repo", target="explore", background=True)
     run = engine.runs[out["run_id"]]
-    assert run.workers[0].status == RUNNING
+    assert run.workers[0].status == QUEUED
 
     # The frame that used to fire at dispatch time: the worker has only just
-    # started, so there is nothing to report yet.
+    # been queued, so there is nothing to report yet.
     engine._wake_caller(run)
     engine._wake_when_settled(run)
 
@@ -343,7 +343,7 @@ def test_the_notice_never_says_finished_over_a_live_worker(tmp_path, monkeypatch
 
     # A worker line saying RUNNING under a "finished" headline is the defect.
     assert "0/1 worker(s) settled" in content
-    assert "[RUNNING] scan the repo" in content
+    assert "[QUEUED] scan the repo" in content
     assert "finished" not in content
     assert "still running" in content
     # A failure is quoted, first line only, so the notice stays readable.

@@ -18,7 +18,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from orchestrator import session
 from orchestrator.chains import ChainResolver
 from orchestrator.engine import OmoEngine
-from orchestrator.models import BLOCKED, INTERRUPTED, PENDING, RUNNING, SUCCEEDED, Run, Worker
+from orchestrator.models import BLOCKED, INTERRUPTED, PENDING, QUEUED, RUNNING, SUCCEEDED, Run, Worker
 from orchestrator.store import RunStore
 
 
@@ -197,7 +197,7 @@ def test_a_worker_that_never_launched_is_interrupted_too(tmp_path):
     path = tmp_path / "runs.json"
     engine = make_engine(path)
     out = engine.dispatch(goal="long job", target="hephaestus", background=True)
-    assert engine.runs[out["run_id"]].workers[0].status in (PENDING, RUNNING)
+    assert engine.runs[out["run_id"]].workers[0].status in (PENDING, QUEUED, RUNNING)
     # The process that owned it is gone, so nothing here holds its session any more.
     session.release_run(out["run_id"])
 

@@ -25,7 +25,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from omo_tools.omo_tool import make_omo_handler  # noqa: E402
 from orchestrator.chains import ChainResolver  # noqa: E402
 from orchestrator.engine import OmoEngine  # noqa: E402
-from orchestrator.models import FAILED, SUCCEEDED, UNVERIFIED_CLAIM_PREFIX, Worker, completion_label  # noqa: E402
+from orchestrator.models import FAILED, QUEUED, SUCCEEDED, UNFINISHED, UNVERIFIED_CLAIM_PREFIX, Worker, completion_label  # noqa: E402
 
 
 @dataclasses.dataclass
@@ -187,6 +187,7 @@ def test_a_running_run_has_no_result_yet():
     ctx, engine = make_engine(lifecycle)
     out = engine.dispatch(goal="long job", target="librarian", background=True)
 
+    assert out["status"] == "queued"
     row = engine.status(out["run_id"])["workers"][0]
 
     assert "result" not in row or row["result"] is None
@@ -222,3 +223,10 @@ def test_succeeded_worker_reads_verified_after_a_passing_review():
 
 def test_completion_label_is_none_before_the_worker_finishes():
     assert completion_label("RUNNING", "", {}) is None
+    assert completion_label(QUEUED, "", {}) is None
+
+
+def test_queued_counts_as_unfinished_for_reconcile():
+    assert QUEUED in UNFINISHED
+    assert QUEUED != SUCCEEDED and QUEUED != FAILED
+    assert completion_label("QUEUED", "pass", {"verifiable": True, "verified": True}) is None

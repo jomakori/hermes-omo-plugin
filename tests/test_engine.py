@@ -1,11 +1,14 @@
 import asyncio
 import dataclasses
+import threading
+import time
 
 import pytest
 
 from orchestrator.chains import ChainResolver
 from orchestrator.engine import OmoEngine
 from orchestrator.guards import GuardError
+from orchestrator.models import QUEUED, RUNNING, SUCCEEDED
 
 
 @dataclasses.dataclass
@@ -84,6 +87,15 @@ def make_engine(lifecycle, config=None):
     engine = OmoEngine(ctx, lifecycle=lifecycle, request_factory=request_factory)
     engine.chains = ChainResolver(config or {})
     return ctx, engine
+
+
+def _wait_for(predicate, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return predicate()
 
 
 def test_dispatch_sync_succeeds_on_primary():
@@ -178,7 +190,7 @@ def test_background_dispatch_then_cancel():
     lifecycle = FakeLifecycle()
     ctx, engine = make_engine(lifecycle)
     out = engine.dispatch(goal="long job", target="hephaestus", background=True)
-    assert out["status"] == "running"
+    assert out["status"] == "queued"
     assert len(ctx.spawned) == 1
     cancelled = engine.cancel(out["run_id"])
     assert cancelled["cancelled"] == 1
@@ -327,6 +339,41 @@ def test_claim_boundary_separates_observed_from_self_reported():
         "result.structured_payload",
         "workers[].review_verdict",
     }
+
+
+def test_a_blocked_worker_reports_queued_not_running_until_admitted():
+    lifecycle = FakeLifecycle()
+    ctx, engine = make_engine(lifecycle, {"admission_cap": 1})
+    out = engine.dispatch(goal="wait for a slot", target="hephaestus", background=True)
+    run = engine.runs[out["run_id"]]
+    worker = run.workers[0]
+    assert worker.status == QUEUED
+    model = str(worker.model or "")
+    assert model
+
+    gate = engine._admission_gate()
+    gate.enter(model)
+    thread = threading.Thread(target=lambda: asyncio.run(ctx.spawned[0]), daemon=True)
+    thread.start()
+    try:
+        assert _wait_for(lambda: any(name == "worker_queued" for name, _ in list(ctx.events)))
+        queued = [payload for name, payload in list(ctx.events) if name == "worker_queued"][0]
+        assert queued["status"] == QUEUED
+        assert queued["queue_position"] == 1
+        assert worker.status == QUEUED
+        assert worker.status != RUNNING
+        assert "worker_running" not in [name for name, _ in ctx.events]
+        assert lifecycle.launches == []
+    finally:
+        gate.leave(model)
+
+    thread.join(10)
+    assert not thread.is_alive()
+    assert worker.status == SUCCEEDED
+    names = [name for name, _ in ctx.events]
+    assert "worker_running" in names
+    assert names.index("worker_queued") < names.index("worker_running")
+    assert lifecycle.launches == [model]
 
 
 def test_every_payload_that_reports_worker_activity_carries_the_boundary():

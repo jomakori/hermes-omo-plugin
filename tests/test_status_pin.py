@@ -1,4 +1,4 @@
-"""Pin the live status struct, and release it only on a clean success.
+"""Pin the live status struct, and release it on any terminal outcome.
 
 Everything here is offline: fake adapters/clients stand in for the gateway, so no
 token is read and no Discord call is made. The three layers are covered where each
@@ -278,30 +278,49 @@ def test_a_successful_run_pins_then_unpins_exactly_once():
     assert all(not action.unpin for action in tracker.tick())
 
 
-def test_a_failed_run_is_pinned_and_never_unpinned():
+def test_a_failed_run_pins_then_unpins_exactly_once():
     tracker = _tracker()
     post = tracker.apply("worker_running", _running("omo_1"))
     tracker.note_message_id("omo_1", "1000")
 
     action = tracker.apply("worker_failed", _settled("omo_1", "FAILED"))
     assert post.pin is True
-    assert not _has_unpin(action)
+    assert action is not None and action.unpin is True
+    assert action.message_id == "1000"
+
+    # One release only: a duplicate terminal event or a tick never unpins again.
+    assert not _has_unpin(tracker.apply("worker_failed", _settled("omo_1", "FAILED")))
+    assert all(not candidate.unpin for candidate in tracker.tick())
 
 
-def test_a_blocked_run_stays_pinned():
+def test_a_blocked_run_unpins():
     tracker = _tracker()
     tracker.apply("worker_running", _running("omo_1"))
     tracker.note_message_id("omo_1", "1000")
 
-    assert not _has_unpin(tracker.apply("worker_blocked", _running("omo_1")))
+    action = tracker.apply("worker_blocked", _running("omo_1"))
+    assert _has_unpin(action)
+    assert all(not candidate.unpin for candidate in tracker.tick())
 
 
-def test_a_cancelled_run_stays_pinned():
+def test_a_cancelled_run_unpins():
     tracker = _tracker()
     tracker.apply("worker_running", _running("omo_1"))
     tracker.note_message_id("omo_1", "1000")
 
+    action = tracker.apply("worker_cancelled", _settled("omo_1", "CANCELLED"))
+    assert _has_unpin(action)
     assert not _has_unpin(tracker.apply("worker_cancelled", _settled("omo_1", "CANCELLED")))
+
+
+def test_a_interrupted_run_unpins():
+    tracker = _tracker()
+    tracker.apply("worker_running", _running("omo_1"))
+    tracker.note_message_id("omo_1", "1000")
+
+    action = tracker.apply("worker_interrupted", _running("omo_1"))
+    assert _has_unpin(action)
+    assert all(not candidate.unpin for candidate in tracker.tick())
 
 
 def test_a_running_run_stays_pinned():
@@ -310,6 +329,16 @@ def test_a_running_run_stays_pinned():
     tracker.note_message_id("omo_1", "1000")
 
     assert not _has_unpin(tracker.apply("worker_running", _running("omo_1", "t2")))
+    assert all(not candidate.unpin for candidate in tracker.tick())
+
+
+def test_a_queued_run_stays_pinned():
+    tracker = _tracker()
+    tracker.apply("worker_queued", _running("omo_1"))
+    tracker.note_message_id("omo_1", "1000")
+
+    assert not _has_unpin(tracker.apply("worker_queued", _running("omo_1", "t2")))
+    assert all(not candidate.unpin for candidate in tracker.tick())
 
 
 def test_a_fanout_unpins_only_after_the_last_worker_succeeds():
@@ -324,14 +353,17 @@ def test_a_fanout_unpins_only_after_the_last_worker_succeeds():
     assert _has_unpin(second)
 
 
-def test_a_fanout_with_one_failure_stays_pinned():
+def test_a_fanout_with_one_failure_unpins_when_the_last_worker_settles():
     tracker = _tracker()
     tracker.apply("worker_running", _running("omo_1", "t1"))
     tracker.apply("worker_running", _running("omo_1", "t2"))
     tracker.note_message_id("omo_1", "1000")
 
-    tracker.apply("worker_succeeded", _settled("omo_1", "SUCCEEDED", "t1"))
-    assert not _has_unpin(tracker.apply("worker_failed", _settled("omo_2", "FAILED", "t2")))
+    first = tracker.apply("worker_succeeded", _settled("omo_1", "SUCCEEDED", "t1"))
+    assert not _has_unpin(first)
+    failed = tracker.apply("worker_failed", _settled("omo_1", "FAILED", "t2"))
+    assert _has_unpin(failed)
+    assert all(not candidate.unpin for candidate in tracker.tick())
 
 
 def test_the_setting_off_never_pins_or_unpins():
@@ -358,18 +390,18 @@ def test_a_terminal_success_with_no_render_change_still_unpins():
     assert action.message_id == "1000"
 
 
-def test_non_vacuity_inverting_the_unpin_condition_reds_the_failed_run():
-    # The failed-run assertion above is only meaningful if the condition it turns
-    # on can actually change the outcome. Inverting it must release the pin on the
-    # very scenario the real tracker leaves alone — so the negative assertion is
-    # not vacuous.
+def test_non_vacuity_inverting_the_terminal_condition_withholds_the_release():
+    # The failed-run release above is only meaningful if the terminal condition
+    # it turns on can actually change the outcome. Inverting it must withhold
+    # the release on the very same scenario — so the positive assertion is not
+    # vacuous.
     tracker = _InvertedTracker(min_edit_interval=0.0)
     tracker.apply("worker_running", _running("omo_1"))
     tracker.note_message_id("omo_1", "1000")
 
     action = tracker.apply("worker_failed", _settled("omo_1", "FAILED"))
 
-    assert _has_unpin(action)
+    assert not _has_unpin(action)
 
 
 def _has_unpin(action: Action | None) -> bool:
@@ -384,10 +416,10 @@ class _ConstantRenderTracker(StatusTracker):
 
 
 class _InvertedTracker(StatusTracker):
-    """Flips the success test, exactly the mistake the real tracker must not make."""
+    """Flips the terminal release condition, the mistake the real tracker must not make."""
 
-    def _all_succeeded(self, state: Any) -> bool:
-        return not super()._all_succeeded(state)
+    def _releases_pin(self, state: Any) -> bool:
+        return not super()._releases_pin(state)
 
 
 # ── notifier: delivery, pin-cap eviction and exactly one retry ────────
@@ -511,17 +543,43 @@ def test_a_successful_run_pins_the_posted_message_and_unpins_it():
     assert engine.pins["omo_1"] is None
 
 
-def test_a_failed_run_pins_but_never_unpins():
+def test_a_failed_run_pins_then_unpins_the_posted_message_once():
     engine = FakeEngine({"omo_1": _discord_route("42")})
     transport = FakeTransport()
     notifier = _notifier(engine, {"42": transport})
 
     notifier.process("worker_running", _running("omo_1"))
-    notifier.process("worker_failed", _settled("omo_1", "FAILED"))
-
     assert transport.pins == ["m1"]
-    assert transport.unpins == []
     assert engine.pins["omo_1"] == "m1"
+
+    notifier.process("worker_failed", _settled("omo_1", "FAILED"))
+    assert transport.unpins == ["m1"]
+    assert engine.pins["omo_1"] is None
+
+    # A duplicate terminal event (or a rotation tick) must not unpin it again.
+    notifier.process("worker_failed", _settled("omo_1", "FAILED"))
+    for action in notifier._tracker.tick():
+        notifier._deliver(action)
+    assert transport.unpins == ["m1"]
+
+
+def test_a_terminal_run_clears_pin_bookkeeping_even_when_unpin_is_refused():
+    class RefusingTransport(FakeTransport):
+        async def unpin(self, run_key: str, message_id: str) -> bool:
+            self.unpins.append(message_id)
+            return False
+
+    engine = FakeEngine({"omo_1": _discord_route("42")})
+    transport = RefusingTransport()
+    notifier = _notifier(engine, {"42": transport})
+
+    notifier.process("worker_running", _running("omo_1"))
+    assert engine.pins["omo_1"] == "m1"
+
+    notifier.process("worker_cancelled", _settled("omo_1", "CANCELLED"))
+    assert transport.unpins == ["m1"]
+    # No stale entry left for pin-cap eviction even though the platform refused.
+    assert engine.pins["omo_1"] is None
 
 
 def test_the_pin_cap_evicts_our_oldest_pin_and_retries_exactly_once():

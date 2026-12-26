@@ -33,15 +33,23 @@ or PENDING is never retried, regardless of what any status notice says.
 
 from __future__ import annotations
 
+import logging
 import random
 import re
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from orchestrator.chains import HOP_REASON_PROVIDER_UNUSABLE
-from orchestrator.models import BLOCKED, FAILED, PENDING, RUNNING, SUCCEEDED, UNAUTHENTICATED
+from orchestrator.chains import HOP_REASON_PROVIDER_UNUSABLE, worker_timed_out
+from orchestrator.models import BLOCKED, FAILED, PENDING, QUEUED, RUNNING, SUCCEEDED, UNAUTHENTICATED
+
+logger = logging.getLogger(__name__)
+
+# Origin tag on every worker this module dispatches, so a later success can
+# cancel only leftover automatic retries and never a direct/user dispatch.
+AUTO_RETRY_ORIGIN = "auto_retry"
 
 # The only statuses an evaluate() call actually acts on. CANCELLED and
 # INTERRUPTED say something about the caller or the gateway, not about
@@ -63,10 +71,10 @@ ALL_CLASSES = (TIMEOUT, PROVIDER_UNUSABLE, PROVIDER_HANG, STALL, VERIFIER_MISMAT
 
 # A worker whose own record still says this is live: never a terminal outcome,
 # never a retry candidate, whatever a notice elsewhere claims.
-_LIVE_STATUSES = (RUNNING, PENDING)
+_LIVE_STATUSES = (RUNNING, PENDING, QUEUED)
 
-# Matches engine._await_worker's own wording exactly (the hard cap).
-_TIMEOUT_PATTERN = re.compile(r"hit the \d+s timeout")
+# Matches engine._await_worker's own wording exactly (the hard cap); the shared
+# predicate keeps the walk guard and this classifier on the same rule.
 # Matches engine._await_worker's own wording exactly (the idle watchdog).
 _STALL_PATTERN = re.compile(r"watchdog stopped it: no activity for")
 # Matches engine._await_worker's own wording exactly (the abandoned-model-call hang).
@@ -99,7 +107,7 @@ def classify_failure(worker: Any) -> str:
         raise LiveWorkerError("worker succeeded; there is no failure to classify")
 
     error = str(getattr(worker, "error", "") or "")
-    if _TIMEOUT_PATTERN.search(error):
+    if worker_timed_out(error):
         return TIMEOUT
     if _PROVIDER_HANG_PATTERN.search(error):
         return PROVIDER_HANG
@@ -213,6 +221,13 @@ POLICY_TABLE: dict[str, RetryPolicy] = {
 }
 
 
+def _retry_root_run_id(worker: Any) -> str:
+    """The originating run a worker's ticket belongs to (own run when unset)."""
+    return (
+        str(getattr(worker, "retry_root_run_id", "") or "").strip() or str(getattr(worker, "run_id", "") or "").strip()
+    )
+
+
 def _stage_key(worker: Any) -> tuple[str, str]:
     """A stable identity for a worker's logical task, independent of its goal text.
 
@@ -242,6 +257,13 @@ class RetryCoordinator:
 
     dispatch: Callable[..., dict[str, Any]]
     reverify: Callable[[Any], dict[str, Any]] | None = None
+    # Thread-safe engine query: True when another unfinished worker already
+    # holds this worker's ticket/task key. Injected so a duplicate is never
+    # dispatched while live work for the same task is still running.
+    has_live_run: Callable[[Any], bool] | None = None
+    # Engine callback cancelling still-unfinished auto_retry-origin duplicates
+    # for a succeeded winner's task_id; never touches the winner or direct runs.
+    cancel_duplicates: Callable[[Any], Any] | None = None
     sleep: Callable[[float], None] = time.sleep
     backoff: Callable[[int], float] = exponential_backoff_with_jitter
     policy_table: dict[str, RetryPolicy] = field(default_factory=lambda: dict(POLICY_TABLE))
@@ -250,6 +272,10 @@ class RetryCoordinator:
     _escalated: set[tuple[str, str]] = field(default_factory=set, init=False)
     _pending_dependents: dict[str, list[tuple[Any, Any]]] = field(default_factory=dict, init=False)
     escalations: list[dict[str, Any]] = field(default_factory=list, init=False)
+    # Serialises the live-check + dispatch pair so two concurrent failures for
+    # the same ticket cannot both observe "no live run" and both dispatch.
+    _dispatch_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _live_skip_logged: set[tuple[str, str]] = field(default_factory=set, init=False)
 
     # ---------------------------------------------------------------- entry
     def evaluate(self, run: Any, worker: Any) -> dict[str, Any] | None:
@@ -281,16 +307,64 @@ class RetryCoordinator:
             return self._handle_dependency_blocked(run, worker, key, policy)
         return self._handle_retryable(run, worker, key, failure_class, policy)
 
+    def _live_duplicate(self, worker: Any, key: tuple[str, str]) -> bool:
+        """Whether another unfinished run already holds this worker's ticket/task key.
+
+        Logs once per key at info when a dispatch is skipped, so a retry storm
+        is visible without repeating the line on every failed worker.
+        """
+        if self.has_live_run is None:
+            return False
+        try:
+            live = bool(self.has_live_run(worker))
+        except Exception:
+            logger.debug("omo-retry: has_live_run failed for %s", key, exc_info=True)
+            return False
+        if live and key not in self._live_skip_logged:
+            self._live_skip_logged.add(key)
+            logger.info(
+                "omo-retry: skipping auto_retry for %s: another unfinished run already holds this task",
+                key,
+            )
+        return live
+
+    def on_worker_succeeded(self, worker: Any) -> list[Any]:
+        """Cancel leftover unfinished auto_retry duplicates when a ticket succeeds.
+
+        Only a worker carrying a ``task_id`` can identify a ticket; plain
+        dispatches (empty ``task_id``) keep their old behaviour. Best-effort:
+        a failing callback never blocks reporting the success.
+        """
+        if not str(getattr(worker, "task_id", "") or "").strip():
+            return []
+        if self.cancel_duplicates is None:
+            return []
+        try:
+            return list(self.cancel_duplicates(worker) or ())
+        except Exception:
+            logger.debug(
+                "omo-retry: cancelling duplicate auto_retry runs failed for task_id=%s",
+                getattr(worker, "task_id", ""),
+                exc_info=True,
+            )
+            return []
+
     # ------------------------------------------------------------- actions
     def _handle_retryable(
         self, run: Any, worker: Any, key: tuple[str, str], failure_class: str, policy: RetryPolicy
     ) -> dict[str, Any] | None:
+        # A live worker for the same ticket/task already owns this work: skip
+        # the auto retry instead of spawning a concurrent duplicate. Checked
+        # before the bound so a duplicate failure reports as a skipped retry,
+        # not a spurious escalation of the same ticket's retry budget.
+        with self._dispatch_lock:
+            if self._live_duplicate(worker, key):
+                return None
         attempts = self._attempts.get(key, 0)
         if attempts >= policy.max_retries:
             return self._escalate(run, worker, failure_class, attempts, missing="retry bound exhausted")
 
         self.sleep(self.backoff(attempts))
-        self._attempts[key] = attempts + 1
 
         goal = worker.task
         if policy.action == "narrowed_retry":
@@ -300,13 +374,24 @@ class RetryCoordinator:
         # next_model_retry: same goal — the chain's own cooldown/bench (see
         # orchestrator.chains) already skips the model that just failed.
 
-        self.dispatch(
-            goal=goal,
-            target=worker.agent_name,
-            background=True,
-            title=worker.title or None,
-            origin="auto_retry",
-        )
+        with self._dispatch_lock:
+            # Re-check and re-read the counter under the lock: a concurrent
+            # evaluate for the same ticket may have dispatched while we slept.
+            attempts = self._attempts.get(key, 0)
+            if attempts >= policy.max_retries:
+                return self._escalate(run, worker, failure_class, attempts, missing="retry bound exhausted")
+            if self._live_duplicate(worker, key):
+                return None
+            self._attempts[key] = attempts + 1
+            self.dispatch(
+                goal=goal,
+                target=worker.agent_name,
+                background=True,
+                title=worker.title or None,
+                origin=AUTO_RETRY_ORIGIN,
+                task_id=str(getattr(worker, "task_id", "") or ""),
+                retry_root_run_id=_retry_root_run_id(worker),
+            )
         return None
 
     def _handle_verifier_mismatch(
@@ -350,16 +435,25 @@ class RetryCoordinator:
         requeued: list[tuple[str, str]] = []
         for _run, worker in pending:
             key = _stage_key(worker)
+            with self._dispatch_lock:
+                if self._live_duplicate(worker, key):
+                    continue
             attempts = self._attempts.get(key, 0)
             self.sleep(self.backoff(attempts))
-            self._attempts[key] = attempts + 1
-            self.dispatch(
-                goal=worker.task,
-                target=worker.agent_name,
-                background=True,
-                title=worker.title or None,
-                origin="auto_retry",
-            )
+            with self._dispatch_lock:
+                if self._live_duplicate(worker, key):
+                    continue
+                attempts = self._attempts.get(key, 0)
+                self._attempts[key] = attempts + 1
+                self.dispatch(
+                    goal=worker.task,
+                    target=worker.agent_name,
+                    background=True,
+                    title=worker.title or None,
+                    origin=AUTO_RETRY_ORIGIN,
+                    task_id=str(getattr(worker, "task_id", "") or ""),
+                    retry_root_run_id=_retry_root_run_id(worker),
+                )
             requeued.append(key)
         return requeued
 
@@ -400,6 +494,7 @@ class RetryCoordinator:
 
 __all__ = [
     "ALL_CLASSES",
+    "AUTO_RETRY_ORIGIN",
     "DEPENDENCY_BLOCKED",
     "DEFAULT_BACKOFF_BASE_SECONDS",
     "DEFAULT_BACKOFF_CAP_SECONDS",

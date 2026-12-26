@@ -11,8 +11,9 @@
   (``tick_seconds``), keeping the message visibly alive;
 * message ids are written back onto the run record via the engine, so a gateway
   restart adopts the same message and keeps editing it;
-* the live struct is pinned once it lands and released exactly once, when the run
-  ends with every worker succeeded — any other outcome leaves it pinned.
+* the live struct is pinned once it lands and released exactly once as soon as
+  the run reaches a terminal outcome — success, failure, cancellation,
+  interruption, block or stall — while an active run keeps its pin.
 
 Everything the worker does is best-effort. A status message is a courtesy: a
 failure to post or edit must never fail the run it describes.
@@ -28,6 +29,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import TimeoutError as _FutureTimeoutError
+from dataclasses import dataclass
 from typing import Any
 
 from orchestrator.status_tracker import Action, StatusTracker
@@ -41,6 +43,15 @@ DEFAULT_TICK_SECONDS = 1.0
 # How long to wait for one delivery to finish on the gateway loop. A status edit
 # is not worth stalling the worker on: a loop that never answers is abandoned.
 DEFAULT_DELIVERY_TIMEOUT = 10.0
+
+
+@dataclass(frozen=True)
+class _SettleInherited:
+    """One queued inherited-message repaint for the status worker thread."""
+
+    run_key: str
+    message_id: str
+    events: list[tuple[str, dict[str, Any]]]
 
 
 class _DeliveryTimeout(Exception):
@@ -76,7 +87,7 @@ class StatusNotifier:
         self._tracker = tracker or StatusTracker(clock=clock)
         self._transport_factory = transport_factory or _default_transport_factory
         self._tick_seconds = max(0.05, float(tick_seconds))
-        self._queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
+        self._queue: queue.Queue[_SettleInherited | tuple[str, dict[str, Any]] | None] = queue.Queue()
         self._transports: dict[str, Any] = {}
         self._thread: threading.Thread | None = None
         self._stopped = threading.Event()
@@ -142,6 +153,16 @@ class StatusNotifier:
         if action is not None:
             self._deliver(action)
 
+    def enqueue_settle_inherited(self, run_key: str, message_id: str, events: list[tuple[str, dict[str, Any]]]) -> None:
+        """Queue an inherited-message repaint for the status worker; never blocks.
+
+        Registration runs on the gateway's load path before the host is serving,
+        so a settle that delivers inline can outlast its 60s load timeout and
+        discard every registration after it. The worker owns delivery: this only
+        appends one item to its existing queue, drained once `start()` runs.
+        """
+        self._queue.put(_SettleInherited(str(run_key), str(message_id), list(events or [])))
+
     def stop(self, timeout: float = 2.0) -> None:
         # The sentinel drains: the loop processes every queued event before the
         # None, so a final edit enqueued at shutdown is delivered rather than
@@ -161,7 +182,16 @@ class StatusNotifier:
                 continue
             if item is None:
                 break
+            if isinstance(item, _SettleInherited):
+                self._process_settle_inherited(item)
+                continue
             self.process(*item)
+
+    def _process_settle_inherited(self, item: _SettleInherited) -> None:
+        try:
+            self.settle_inherited(item.run_key, item.message_id, item.events)
+        except Exception:  # pragma: no cover - best effort by contract
+            logger.debug("OMO inherited status settle failed for %s", item.run_key, exc_info=True)
 
     def _flush_rotations(self) -> None:
         try:
@@ -209,9 +239,9 @@ class StatusNotifier:
         loop = getattr(transport, "loop", None)
         try:
             if action.kind == "unpin":
-                # A terminal success whose render did not change: there is nothing
+                # A terminal run whose render did not change: there is nothing
                 # to edit, only the pin to release.
-                self._unpin(transport, action.run_key, action.message_id, loop)
+                self._unpin(transport, action.run_key, action.message_id, loop, terminal=True)
                 return
             if action.kind == "post":
                 message_id = _await(transport.post(action.run_key, action.text), loop)
@@ -239,19 +269,21 @@ class StatusNotifier:
                     if action.pin:
                         self._pin(transport, action.run_key, str(message_id), loop)
                 return
-            ok = _await(transport.edit(action.run_key, str(action.message_id), action.text), loop)
-            if not ok and getattr(transport, "last_gone", False):
-                # The message is gone (deleted, or a different process owns it):
-                # forget the id so the next transition posts a fresh one.
-                self._tracker.note_message_id(action.run_key, None)
-                self._record(action.run_key, None)
-                # Its pin died with it. Keeping the record would leave the oldest-
-                # pin eviction chasing an id nobody can unpin.
-                self._clear_pin(action.run_key, str(action.message_id))
-            if action.unpin:
-                # Unpin regardless of the edit's fate: the run ended successfully,
-                # so the pin should not outlive it even if the final edit was lost.
-                self._unpin(transport, action.run_key, action.message_id, loop)
+            try:
+                ok = _await(transport.edit(action.run_key, str(action.message_id), action.text), loop)
+                if not ok and getattr(transport, "last_gone", False):
+                    # The message is gone (deleted, or a different process owns it):
+                    # forget the id so the next transition posts a fresh one.
+                    self._tracker.note_message_id(action.run_key, None)
+                    self._record(action.run_key, None)
+                    # Its pin died with it. Keeping the record would leave the oldest-
+                    # pin eviction chasing an id nobody can unpin.
+                    self._clear_pin(action.run_key, str(action.message_id))
+            finally:
+                if action.unpin:
+                    # Unpin regardless of the edit's fate: the run ended, so the
+                    # pin should not outlive it even if the final edit was lost.
+                    self._unpin(transport, action.run_key, action.message_id, loop, terminal=True)
         except _DeliveryTimeout as exc:
             # Fix requirement 3: a timeout is the one failure mode that used to
             # be totally invisible (DEBUG, and the coroutine kept running after
@@ -344,19 +376,34 @@ class StatusNotifier:
             return
         self._unpin(other, str(other_run), pinned_id, loop)
 
-    def _unpin(self, transport: Any, run_key: str, message_id: str | None, loop: Any) -> None:
-        """Release the struct's pin; best-effort, never fatal."""
+    def _unpin(
+        self,
+        transport: Any,
+        run_key: str,
+        message_id: str | None,
+        loop: Any,
+        *,
+        terminal: bool = False,
+    ) -> None:
+        """Release the struct's pin; best-effort, never fatal.
+
+        A terminal release always drops our pin bookkeeping afterwards — even
+        when the platform cannot unpin or the call fails — so a finished run
+        never leaves a stale entry for the pin-cap eviction to chase.
+        """
         if not message_id:
             return
         unpin = getattr(transport, "unpin", None)
-        if not callable(unpin):
-            return
-        try:
-            ok = _await(unpin(run_key, str(message_id)), loop)
-        except Exception:  # pragma: no cover - best effort by contract
-            logger.debug("OMO status unpin declined for %s", run_key, exc_info=True)
-            return
-        if ok:
+        if callable(unpin):
+            try:
+                ok = _await(unpin(run_key, str(message_id)), loop)
+            except Exception:  # pragma: no cover - best effort by contract
+                logger.debug("OMO status unpin declined for %s", run_key, exc_info=True)
+                ok = False
+            if ok:
+                self._clear_pin(run_key, str(message_id))
+                return
+        if terminal:
             self._clear_pin(run_key, str(message_id))
 
     def _record(self, run_key: str, message_id: str | None) -> None:

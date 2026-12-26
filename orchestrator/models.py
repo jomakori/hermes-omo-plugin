@@ -14,6 +14,8 @@ from orchestrator.artifact_verify import COULD_NOT_CHECK
 from roster import agent
 
 PENDING = "PENDING"
+# Arrived and waiting for an admission slot: live, not yet launched, not RUNNING.
+QUEUED = "QUEUED"
 RUNNING = "RUNNING"
 SUCCEEDED = "SUCCEEDED"
 FAILED = "FAILED"
@@ -28,7 +30,7 @@ INTERRUPTED = "INTERRUPTED"
 UNAUTHENTICATED = "UNAUTHENTICATED"
 
 # Statuses that only a live process can hold; anything else is a finished record.
-UNFINISHED = (PENDING, RUNNING, RETRYING)
+UNFINISHED = (PENDING, QUEUED, RUNNING, RETRYING)
 
 
 def as_int(value: Any, default: int = 0) -> int:
@@ -205,6 +207,11 @@ class Worker:
     finished_at: float | None = None
     # Task-graph fields. A plain dispatch leaves them empty.
     task_id: str = ""
+    # Runtime-only root run this worker's ticket belongs to: empty for a normal
+    # dispatch (root is its own run_id), stamped by dispatch() when an automatic
+    # retry is created from a failed worker so same-ticket collisions are scoped
+    # to one originating run. Never persisted (a restart has no live retry tree).
+    retry_root_run_id: str = ""
     depends_on: tuple[str, ...] = ()
     # A reconciler (a coordinator that reports on the work) has to run even when
     # one of the tasks it reports on failed: blocking it hides the failure from
@@ -214,6 +221,10 @@ class Worker:
     review_cycles: int = 0
     review_verdict: str = ""
     hop_history: list[dict[str, str]] = field(default_factory=list)
+    # Runtime-only: when this child's current launch attempt began. A resumed
+    # attempt gets a fresh baseline so old give-up rows and old sessions are
+    # ignored. Never persisted (a restart has no live child).
+    attempt_started_at: float = 0.0
     # The child session this worker runs in, resolved at launch (the launch handle
     # names no session, so the profile's newest session at launch is pinned here).
     # The status line reads the worker's live tool call from it.

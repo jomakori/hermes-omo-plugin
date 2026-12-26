@@ -299,6 +299,29 @@ def test_notifier_posts_once_then_edits_the_same_message():
     assert engine.recorded[0] == ("omo_1", "9001")
 
 
+def test_notifier_renders_a_queued_worker_as_waiting_not_running():
+    engine = FakeEngineForStatus({"platform": "discord", "chat_id": "42", "thread_id": ""})
+    now = [1000.0]
+    tracker = StatusTracker(clock=lambda: now[0], min_edit_interval=0.0)
+    transport = FakeTransport()
+    notifier = StatusNotifier(FakeCtx(None), engine=engine, tracker=tracker, transport_factory=lambda route: transport)
+    payload = {"run_id": "omo_q", "goal": "g", "agent": "hephaestus", "status": "QUEUED"}
+
+    notifier.process("worker_queued", {**payload, "queue_position": 2})
+    assert len(transport.posts) == 1
+    posted = transport.posts[0][1]
+    assert "⌛" in posted
+    assert "position 2" in posted
+    assert "🔁" not in posted
+
+    now[0] += 10
+    notifier.process("worker_running", payload)
+    assert transport.edits
+    edited = transport.edits[-1][2]
+    assert "🔁" in edited
+    assert "position 2" not in edited
+
+
 def test_notifier_posts_a_fresh_message_when_the_old_one_is_gone():
     engine = FakeEngineForStatus({"platform": "discord", "chat_id": "42", "thread_id": ""})
     notifier = _notifier(engine)

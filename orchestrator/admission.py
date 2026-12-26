@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
@@ -88,6 +88,15 @@ class AdmissionGate:
         self._counts: dict[Tier, int] = {}
         self._in_flight = 0
         self._max_observed = 0
+        # Strict arrival-order admission: every ``enter`` takes a ticket and may
+        # only proceed once all earlier tickets have been admitted. Without this
+        # a wake-up could let a later call on a free tier overtake work that was
+        # already waiting for a slot.
+        self._next_ticket = 0
+        self._serving_ticket = 0
+        # Tickets whose waiter was cancelled while queued: skipped at the head
+        # so one abandoned call can never block every later arrival behind it.
+        self._abandoned_tickets: set[int] = set()
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any] | None) -> AdmissionGate:
@@ -118,17 +127,89 @@ class AdmissionGate:
 
     # -- admission -----------------------------------------------------------
 
-    def enter(self, model: str) -> None:
-        """Block until a call for `model` fits under every tier, then count it."""
-        limits = self._limits(model)
+    def _fits(self, limits: Mapping[Tier, int]) -> bool:
+        """Whether every tier in `limits` still has room (caller holds the lock)."""
+        return all(self._counts.get(tier, 0) < cap for tier, cap in limits.items())
+
+    def _advance_serving_locked(self) -> None:
+        """Skip abandoned tickets at the head of the queue (caller holds lock)."""
+        while self._serving_ticket in self._abandoned_tickets:
+            self._abandoned_tickets.discard(self._serving_ticket)
+            self._serving_ticket += 1
+
+    def notify(self) -> None:
+        """Wake waiters so a cancelled predicate can be re-checked immediately."""
         with self._condition:
-            while any(self._counts.get(tier, 0) >= cap for tier, cap in limits.items()):
-                self._condition.wait()
+            self._condition.notify_all()
+
+    def enter(
+        self,
+        model: str,
+        *,
+        on_queued: Callable[[int], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Block until a call for `model` fits under every tier, then count it.
+
+        Waiters are admitted strictly in arrival order. ``on_queued`` (optional)
+        is called once with the one-based queue position if this call has to wait;
+        it runs outside the condition lock so reporting can never hold the gate,
+        and before admission so a queued worker is never reported as running.
+
+        ``cancelled`` (optional) is checked while waiting. A waiter whose
+        predicate turns true abandons its ticket without taking a slot, advances
+        the queue past that ticket and wakes later waiters; returns False when
+        abandoned, True once admitted.
+        """
+
+        def is_cancelled() -> bool:
+            return bool(cancelled()) if cancelled is not None else False
+
+        with self._condition:
+            ticket = self._next_ticket
+            self._next_ticket += 1
+            limits = self._limits(model)
+            if is_cancelled():
+                self._abandoned_tickets.add(ticket)
+                if ticket == self._serving_ticket:
+                    self._advance_serving_locked()
+                self._condition.notify_all()
+                return False
+            if ticket == self._serving_ticket and self._fits(limits):
+                self._serving_ticket += 1
+                self._advance_serving_locked()
+            else:
+                position = ticket - self._serving_ticket + 1
+                if on_queued is not None:
+                    self._condition.release()
+                    try:
+                        on_queued(position)
+                    except Exception:
+                        # A reporting hook must never wedge the queue by
+                        # abandoning a ticket that later callers wait behind.
+                        pass
+                    finally:
+                        self._condition.acquire()
+                while True:
+                    if is_cancelled():
+                        self._abandoned_tickets.add(ticket)
+                        if ticket == self._serving_ticket:
+                            self._advance_serving_locked()
+                        self._condition.notify_all()
+                        return False
+                    if ticket == self._serving_ticket and self._fits(limits):
+                        self._serving_ticket += 1
+                        self._advance_serving_locked()
+                        break
+                    self._condition.wait()
             for tier in limits:
                 self._counts[tier] = self._counts.get(tier, 0) + 1
             self._in_flight += 1
             if self._in_flight > self._max_observed:
                 self._max_observed = self._in_flight
+            # The next ticket may fit on other tiers without a leave waking it.
+            self._condition.notify_all()
+            return True
 
     def leave(self, model: str) -> None:
         """Release the slot `enter` took, waking whoever is queued behind it."""

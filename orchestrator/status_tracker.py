@@ -57,7 +57,7 @@ DEFAULT_PHRASE_INTERVAL = ROTATE_INTERVAL_SECONDS
 DEFAULT_MOVE_INTERVAL = 0.0
 # Pin the live struct while the run is live (default on). Pinning itself is the
 # transport's job; the tracker only decides when: pin on the post that places the
-# struct and unpin the moment the run ends with every worker succeeded.
+# struct and unpin the moment the run reaches any terminal outcome.
 DEFAULT_PIN_MESSAGE = True
 
 # A non-terminal run is re-rendered on this cadence even when no worker event
@@ -98,9 +98,9 @@ class Action:
 
     The ``pin`` flag asks the notifier to pin the message this action leaves live
     (the fresh id of a ``post``/``move``). The ``unpin`` flag asks it to release
-    ``message_id``, once, when the run has ended with every worker succeeded. A
-    run that ends there without a render change emits the dedicated ``unpin``
-    kind (no text, nothing to edit) so the release still happens.
+    ``message_id``, once, when the run has reached a terminal outcome. A run
+    that ends there without a render change emits the dedicated ``unpin`` kind
+    (no text, nothing to edit) so the release still happens.
     """
 
     kind: str  # "post" | "edit" | "move" | "unpin"
@@ -124,6 +124,7 @@ class _Phase:
     reviewer: str = ""
     verdict: str = ""
     cycle: int = 0
+    queue_position: int = 0
 
 
 @dataclass
@@ -264,10 +265,10 @@ class StatusTracker:
         # the message was last drawn.
         if state.terminal and state.ended_at is None:
             state.ended_at = now
-        # Unpin exactly once, and only on the successful terminal: a failed,
-        # blocked, cancelled or interrupted run (or one still running) stays
-        # pinned, as does any non-terminal state.
-        if self.pin_message and state.terminal and self._all_succeeded(state) and not state.unpinned:
+        # Unpin exactly once on any terminal outcome — success, failure,
+        # cancellation, interruption or block all stop the run, so the pin must
+        # not outlive it. A non-terminal state stays pinned.
+        if self.pin_message and self._releases_pin(state) and not state.unpinned:
             state.unpinned = True
             state.unpin_pending = True
         action = self._maybe_emit(state, now, force=state.terminal)
@@ -452,15 +453,14 @@ class StatusTracker:
             return False
         return all(block.run_status() in _SETTLED_RUN for block in state.blocks)
 
-    def _all_succeeded(self, state: _RunState) -> bool:
-        """True only when every worker finished successfully.
+    def _releases_pin(self, state: _RunState) -> bool:
+        """Whether the state has reached the condition that releases the pin.
 
-        This is the single condition the unpin turns on. Overriding it inverts the
-        release (a test uses that to prove the condition is not vacuous).
+        Every terminal outcome releases it, never a still-active state. Overriding
+        this inverts the release (a test uses that to prove the condition is not
+        vacuous).
         """
-        if not state.blocks:
-            return False
-        return all(block.run_status() == "done" for block in state.blocks)
+        return state.terminal
 
     # ── rendering ─────────────────────────────────────────────────────
     def _activity_for(self, block: _Block, now: float) -> str:
@@ -490,7 +490,7 @@ class StatusTracker:
                 # D2: a phase stuck pending (dispatch or run) renders honestly
                 # how long it has been waiting since the run was created,
                 # instead of a static hourglass with no information at all.
-                if phase.status == "pending" and state.created_at is not None:
+                if phase.status in ("pending", "queued") and state.created_at is not None:
                     rendered["waiting"] = _format_duration(state.created_at, now)
                 if phase.name == "run":
                     rendered["run_id"] = phase.run_id
@@ -499,6 +499,8 @@ class StatusTracker:
                     rendered["duration"] = phase.duration
                     rendered["cause"] = phase.cause
                     rendered["model"] = phase.model
+                    if phase.queue_position:
+                        rendered["queue_position"] = phase.queue_position
                     if phase.status == "current":
                         # Live rows carry the work's name and how long it has run,
                         # never the opaque task ref.
@@ -620,10 +622,26 @@ class StatusTracker:
         if hop:
             block.hop = hop
 
+    def _queue(self, block: _Block, payload: dict[str, Any], now: float) -> None:
+        """A worker waiting behind the admission gate: live, but not launched."""
+        block.phase("dispatch").status = "done"
+        run = block.phase("run")
+        run.status = "queued"
+        run.run_id = str(payload.get("run_id") or "")
+        run.task_id = str(payload.get("task_id") or payload.get("run_ref") or "")
+        run.detail = str(payload.get("task") or payload.get("goal") or block.process or "").strip()
+        run.model = str(payload.get("model") or run.model or "").strip()
+        try:
+            run.queue_position = int(payload.get("queue_position") or 0)
+        except (TypeError, ValueError):
+            run.queue_position = 0
+        self._enrich(block, payload)
+
     def _start(self, block: _Block, payload: dict[str, Any], now: float) -> None:
         block.phase("dispatch").status = "done"
         run = block.phase("run")
         run.status = "current"
+        run.queue_position = 0
         run.run_id = str(payload.get("run_id") or "")
         run.task_id = str(payload.get("task_id") or payload.get("run_ref") or "")
         run.detail = str(payload.get("task") or payload.get("goal") or block.process or "").strip()
@@ -792,7 +810,7 @@ def _h_run_finished(tracker: StatusTracker, state: _RunState, payload: dict[str,
     for block in state.blocks:
         block.phase("dispatch").status = "done"
         run = block.phase("run")
-        if run.status in ("pending", "current"):
+        if run.status in ("pending", "queued", "current"):
             run.status = "done" if overall == "done" else overall
         # Only the live tool-call activity is scrubbed here: the hop trail
         # (set by the worker's own terminal event, if any) must survive a
@@ -835,7 +853,9 @@ def _worker_handler(status: str):
                 _reviewer_running(tracker, state, payload, parent)
             return
         block = tracker._block(state, payload.get("agent"), payload.get("task_id"))
-        if status == "current":
+        if status == "queued":
+            tracker._queue(block, payload, now)
+        elif status == "current":
             tracker._start(block, payload, now)
         else:
             tracker._finish(block, status, payload, now)
@@ -853,6 +873,7 @@ _HANDLERS: dict[str, Callable[[StatusTracker, _RunState, dict[str, Any], float],
     "review_verdict": _h_review_verdict,
     "reviewer_failed": _h_reviewer_failed,
     "run_finished": _h_run_finished,
+    "worker_queued": _worker_handler("queued"),
     "worker_running": _worker_handler("current"),
     "worker_succeeded": _worker_handler("done"),
     "worker_failed": _worker_handler("failed"),

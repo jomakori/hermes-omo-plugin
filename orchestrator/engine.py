@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+import math
 import os
 import re
 import threading
@@ -30,14 +31,17 @@ from orchestrator.chains import (
     render_hop_trail,
     status_from_message,
     turn_not_started,
+    worker_timed_out,
 )
 from orchestrator.crash_reason import crash_reason_for
 from orchestrator.guards import GuardError, check_delegation
 from orchestrator.models import (
+    BLOCKED,
     CANCELLED,
     FAILED,
     INTERRUPTED,
     PENDING,
+    QUEUED,
     RUNNING,
     SUCCEEDED,
     UNFINISHED,
@@ -47,10 +51,12 @@ from orchestrator.models import (
 )
 from orchestrator.personas import MAX_CONTEXT_CHARS, compose_context
 from orchestrator.retry_policy import (
+    AUTO_RETRY_ORIGIN,
     DEFAULT_BACKOFF_BASE_SECONDS,
     DEFAULT_BACKOFF_CAP_SECONDS,
     DEFAULT_BACKOFF_FACTOR,
     RetryCoordinator,
+    _stage_key,
     exponential_backoff_with_jitter,
 )
 from orchestrator.self_patch import SELF_PATCH_ORIGIN, build_self_patch_task
@@ -222,6 +228,21 @@ def _status_rows(run: Run) -> list[dict[str, Any]]:
 class WatchdogStop(RuntimeError):
     """A child the watchdog stopped, so the caller fails the hop instead of waiting."""
 
+    def __init__(self, message: str, *, timed_out: bool = False) -> None:
+        super().__init__(message)
+        # Explicit kind so the walk never mistakes the hard cap for a stall it
+        # may resume on the same model.
+        self.timed_out = timed_out
+
+
+def _finite_epoch(value: Any) -> float | None:
+    """Parse an epoch timestamp defensively; unparsable or non-finite is None."""
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return stamp if math.isfinite(stamp) else None
+
 
 def _result_field(result: Any, name: str) -> Any:
     """Read a result field from a mapping or an object.
@@ -277,8 +298,14 @@ class OmoEngine:
         self._reconcile_thread: threading.Thread | None = None
         self._reconcile_stop: threading.Event | None = None
         self._persist_lock = threading.Lock()
+        self._runs_lock = threading.RLock()
         self.chains: Any = None
         self.runs: dict[str, Run] = {}
+        # Run ids this engine itself put in the process-wide hold registry.
+        # Tracked per engine so shutdown/cancel release only holds this engine
+        # took and never a sibling engine's.
+        self._held_runs: set[str] = set()
+        self._held_runs_lock = threading.Lock()
         # The shadow dispatch id per run, so the outcome written when a worker
         # finishes can join back to the row written when it started.
         self._dispatch_ids: dict[str, str] = {}
@@ -290,6 +317,9 @@ class OmoEngine:
         # sweep with no notifier has no message to edit. `_swept_runs` makes the
         # late sweep idempotent (a second attach settles nothing twice).
         self._inherited_settled: list[tuple[Worker, str]] = []
+        # Terminal inherited runs that still carry pin bookkeeping but no live
+        # worker to settle them: queued for the same one-pass settle sweep.
+        self._inherited_stale_pins: list[tuple[str, str, list[tuple[str, dict[str, Any]]]]] = []
         self._swept_runs: set[str] = set()
         # The live transcript writer per run (orchestrator.live_transcript), keyed
         # by run_id. A cached ``None`` is a valid value -- a run whose writer could
@@ -409,15 +439,18 @@ class OmoEngine:
         # so a dead row must already read INTERRUPTED by the time they see it.
         newly_interrupted = self._reconcile_orphans(loaded)
         self._inherited_settled = list(newly_interrupted)
+        self._inherited_stale_pins = self._collect_stale_pinned(loaded)
         self._arm_reconcile_timer()
         adopted = {run_id: run for run_id, run in loaded.items() if run_id not in self.runs}
         if adopted:
-            self.runs.update(adopted)
+            with self._runs_lock:
+                self.runs.update(adopted)
+                snapshot = dict(self.runs)
             # Write the downgrade back: the record must not keep claiming a
             # process that is gone, and a second reader must not have to
             # rediscover it.
             with self._persist_lock:
-                self._store.save(dict(self.runs))
+                self._store.save(snapshot)
         # A self-patch dispatch calls back into `self.dispatch` -- chain
         # resolution, a provider round trip, persistence of its own new run --
         # and `_restore()` runs inline in the constructor `register()` calls.
@@ -432,6 +465,7 @@ class OmoEngine:
         # Last, once: repaint and unpin the messages this process inherited. It has
         # to follow the adoption — the route the delivery resolves off `self.runs`.
         self._settle_inherited_status(newly_interrupted)
+        self._settle_inherited_pins(self._inherited_stale_pins)
         logger.info(
             "omo: restore completed in %.3fs; %d orphaned worker(s) queued for deferred self-patch",
             time.monotonic() - started,
@@ -519,9 +553,85 @@ class OmoEngine:
             if session.run_is_held(run_id) or session.session_is_held(run.session_id):
                 continue
             try:
-                notifier.settle_inherited(run_id, str(run.status_message_id), events)
+                enqueue = getattr(notifier, "enqueue_settle_inherited", None)
+                if callable(enqueue):
+                    enqueue(run_id, str(run.status_message_id), events)
+                else:
+                    notifier.settle_inherited(run_id, str(run.status_message_id), events)
             except Exception:  # noqa: BLE001 - status is a courtesy, never a gate
                 logger.debug("OMO inherited-pin sweep failed for %s", run_id, exc_info=True)
+            else:
+                self._swept_runs.add(run_id)
+
+    def _collect_stale_pinned(self, loaded: dict[str, Run]) -> list[tuple[str, str, list[tuple[str, dict[str, Any]]]]]:
+        """Already-terminal inherited runs still carrying pin bookkeeping.
+
+        A run that ended before the process died never gets another worker
+        event, so the orphan pass has nothing to settle. Its old message can
+        still be pinned and its `status_pinned_id` still names that pin; leave
+        it alone and it stays pinned forever and keeps a stale entry for the
+        pin-cap eviction. Collect it once for the same settle sweep.
+        """
+        pending: list[tuple[str, str, list[tuple[str, dict[str, Any]]]]] = []
+        for run_id, run in loaded.items():
+            if run_id in self.runs or run_id in self._swept_runs:
+                continue
+            if not getattr(run, "status_pinned_id", None):
+                continue
+            if session.run_is_held(run_id) or session.session_is_held(run.session_id):
+                continue
+            if any(worker.status in UNFINISHED for worker in run.workers):
+                continue
+            message_id = getattr(run, "status_message_id", None) or getattr(run, "status_pinned_id", None)
+            if not message_id:
+                continue
+            pending.append((run_id, str(message_id), self._terminal_status_events(run)))
+        return pending
+
+    def _terminal_status_events(self, run: Run) -> list[tuple[str, dict[str, Any]]]:
+        """The terminal worker events that already finished this run, for a repaint."""
+        events: list[tuple[str, dict[str, Any]]] = []
+        for worker in run.workers:
+            status = worker.status
+            if status == SUCCEEDED:
+                event = "worker_succeeded"
+            elif status == CANCELLED:
+                event = "worker_cancelled"
+            elif status == INTERRUPTED:
+                event = "worker_interrupted"
+            elif status == BLOCKED:
+                event = "worker_blocked"
+            else:
+                event = "worker_failed"
+            payload = self._worker_event(run, worker)
+            if event == "worker_interrupted":
+                payload = {**payload, "cause": worker.error or INTERRUPTED_CAUSE}
+            events.append((event, payload))
+        if not events:
+            events.append(("run_finished", {"run_id": run.run_id, "goal": run.goal, "status": "FAILED"}))
+        return events
+
+    def _settle_inherited_pins(self, pending: list[tuple[str, str, list[tuple[str, dict[str, Any]]]]]) -> None:
+        """Queue the one-pass repaint/unpin for terminal inherited stale pins."""
+        notifier = self._status
+        if notifier is None or not pending:
+            return
+        for run_id, message_id, events in pending:
+            if run_id in self._swept_runs:
+                continue
+            run = self.runs.get(run_id)
+            if run is None:
+                continue
+            if session.run_is_held(run_id) or session.session_is_held(run.session_id):
+                continue
+            try:
+                enqueue = getattr(notifier, "enqueue_settle_inherited", None)
+                if callable(enqueue):
+                    enqueue(run_id, message_id, events)
+                else:
+                    notifier.settle_inherited(run_id, message_id, events)
+            except Exception:  # noqa: BLE001 - status is a courtesy, never a gate
+                logger.debug("OMO inherited stale-pin sweep failed for %s", run_id, exc_info=True)
             else:
                 self._swept_runs.add(run_id)
 
@@ -536,18 +646,22 @@ class OmoEngine:
             return
         loaded = self._store.load()
         newly_interrupted = self._reconcile_orphans(loaded)
-        if not newly_interrupted:
+        stale_pins = self._collect_stale_pinned(loaded)
+        if not newly_interrupted and not stale_pins:
             return
         adopted = {run_id: run for run_id, run in loaded.items() if run_id not in self.runs}
-        self.runs.update(adopted)
+        with self._runs_lock:
+            self.runs.update(adopted)
+            snapshot = dict(self.runs)
         # Runs found on disk after registration get their message ids now: the
         # tracker must edit the struct the previous process posted, not post again.
         self._adopt_status_messages(adopted)
         with self._persist_lock:
-            self._store.save(dict(self.runs))
+            self._store.save(snapshot)
         for worker, _cause in newly_interrupted:
             self._maybe_dispatch_self_patch(worker)
         self._settle_inherited_status(newly_interrupted)
+        self._settle_inherited_pins(stale_pins)
 
     def _reconcile_loop(self, stop: threading.Event, seconds: float) -> None:
         while not stop.wait(seconds):
@@ -579,23 +693,32 @@ class OmoEngine:
         self._reconcile_thread = thread
         thread.start()
 
-    @staticmethod
-    def _release_if_settled(run: Run) -> None:
+    def _release_if_settled(self, run: Run) -> None:
         """Drop a run's session hold once nothing in this process executes it.
 
         A retry leaves a successor worker unfinished and that one keeps the session
         live, so the hold is only dropped when the whole run is done.
         """
         if not any(worker.status in UNFINISHED for worker in run.workers):
-            session.release_run(run.run_id)
+            self._release_held_run(run.run_id)
+
+    def _release_held_run(self, run_id: str) -> None:
+        """Release a hold only when this engine took it; siblings stay untouched."""
+        with self._held_runs_lock:
+            if run_id not in self._held_runs:
+                return
+            self._held_runs.discard(run_id)
+        session.release_run(run_id)
 
     def _persist(self) -> None:
         """Checkpoint the registry: a restart must find the work, not an empty list."""
         if self._store is None:
             return
         self._restore()
+        with self._runs_lock:
+            snapshot = dict(self.runs)
         with self._persist_lock:
-            self._store.save(dict(self.runs))
+            self._store.save(snapshot)
 
     def _resolve_target(
         self, *, target: str | None, category: str | None, parent_agent: str | None
@@ -703,6 +826,8 @@ class OmoEngine:
         parent_agent: str | None = None,
         title: str | None = None,
         origin: str = "",
+        task_id: str = "",
+        retry_root_run_id: str = "",
     ) -> dict[str, Any]:
         # Who is calling. The tool handlers cannot name their own caller — the
         # agent name lives on the worker this process launched, not on the call —
@@ -735,6 +860,14 @@ class OmoEngine:
             chain=chain,
             title=str(title or "").strip(),
             model=chain[0] if chain else None,
+            # Auto-retry dispatches carry the originating ticket id so another
+            # failure for the same ticket can see this retry and a later winner
+            # can cancel it; plain dispatches leave it empty.
+            task_id=str(task_id or "").strip(),
+            # Runtime-only attribution for that ticket: the failed worker's root
+            # run, so task ids like the graph default `task-1` never collide
+            # across unrelated runs.
+            retry_root_run_id=str(retry_root_run_id or "").strip(),
             # Tagged before anything else touches this worker: the recursion
             # guard in _maybe_dispatch_self_patch checks this first and
             # unconditionally refuses a second self-patch dispatch from a run
@@ -756,10 +889,13 @@ class OmoEngine:
         # Remember where the session's replies land before leaving the caller's
         # turn: the worker thread that reports progress has no ContextVars.
         session.apply_route(run, session.current_route())
-        self.runs[run_id] = run
+        with self._runs_lock:
+            self.runs[run_id] = run
         # This process is executing it, so its session counts as held until the last
         # worker settles — the only liveness evidence reconciliation trusts (#59).
         session.hold_run(run_id, run.session_id)
+        with self._held_runs_lock:
+            self._held_runs.add(run_id)
         self._persist()
 
         spec = AGENTS[name]
@@ -797,11 +933,13 @@ class OmoEngine:
         )
 
         if background:
-            worker.status = RUNNING
+            # Not admitted yet: the spawned walk takes a slot before it may be
+            # reported RUNNING (the gate reports QUEUED while it waits).
+            worker.status = QUEUED
             self._spawn(self._run_worker_and_wake(run, worker, request))
             return {
                 "run_id": run_id,
-                "status": "running",
+                "status": worker.status.lower(),
                 "agent": spec.display,
                 "model": worker.model,
                 "tree": run.tree(),
@@ -835,7 +973,9 @@ class OmoEngine:
         if not subagent_id:
             return None
         # Snapshot: a dispatch from another thread can append runs (see _spawn).
-        for run in list(self.runs.values()):
+        with self._runs_lock:
+            runs = list(self.runs.values())
+        for run in runs:
             for worker in run.workers:
                 if str(getattr(worker.handle, "subagent_id", "") or "") == subagent_id:
                     return worker.agent_name
@@ -1071,6 +1211,7 @@ class OmoEngine:
         # existed still owes its repaint and its unpin: the sweep is deferred
         # until there is something to deliver it to.
         self._settle_inherited_status(self._inherited_settled)
+        self._settle_inherited_pins(self._inherited_stale_pins)
         # `register()` calls this synchronously before it returns, so the
         # self-patch backlog `_restore()` queued must drain off this thread,
         # not on it -- that inline call is exactly what used to block
@@ -1294,13 +1435,23 @@ class OmoEngine:
         """
         return render_hop_trail(worker.hop_history)
 
+    def _attempt_baseline(self, worker: Worker) -> float:
+        """When this launch attempt began; each resumed/new attempt has its own."""
+        for name in ("attempt_started_at", "started_at"):
+            stamp = _finite_epoch(getattr(worker, name, None))
+            if stamp is not None and stamp > 0:
+                return stamp
+        return time.time()
+
     def _capture_activity_session(self, worker: Worker) -> None:
         """Pin the child session the watchdog and the status line read.
 
         The launch handle names no child session (see ``orchestrator.worker_activity``),
-        so the profile's newest session at launch is adopted. Done once, and never
-        fatal: no session just means the canned phrase stands and the watchdog has
-        no liveness signal to judge by.
+        so the profile's newest session at launch is adopted. Done once per launch
+        attempt, and never fatal: no session just means the canned phrase stands and
+        the watchdog has no liveness signal to judge by. A resumed attempt clears the
+        old pin in ``_run_sync`` and adopts a session started at or after its own
+        launch, so stale messages from the previous child cannot be read as silence.
         """
         if worker.activity_session:
             return
@@ -1311,7 +1462,7 @@ class OmoEngine:
                 worker_activity.session_at_launch(
                     worker.agent_name,
                     self._config("activity_profiles_dir", None),
-                    since=worker.started_at,
+                    since=self._attempt_baseline(worker),
                     profile=self._activity_profile(),
                 )
                 or ""
@@ -1499,16 +1650,63 @@ class OmoEngine:
             return self._outcome(run, worker)
         while True:
             worker.model = request.model
-            worker.status = RUNNING
-            self._progress("worker_running", self._worker_event(run, worker))
             error = ""
             # Admission control (SL-9): the slot is held from launch until the
             # child's result is in hand, so a burst queues here instead of at the
             # provider. The model is pinned before `request` can be rewritten by a
             # stall resume, so the release always matches the acquisition.
             admitted = request.model or ""
-            self._admission_gate().enter(admitted)
+
+            def on_queued(position: int, _run: Run = run, _worker: Worker = worker) -> None:
+                # Still waiting for a slot: never report RUNNING before admission,
+                # because that is what booked a dispatch slot for work nobody was
+                # doing (#59).
+                if _worker.cancel_requested or _worker.status == CANCELLED:
+                    return
+                _worker.status = QUEUED
+                payload = self._worker_event(_run, _worker)
+                payload["queue_position"] = position
+                self._progress("worker_queued", payload)
+
+            if worker.cancel_requested or worker.status == CANCELLED:
+                # Cancelled between dispatch and admission: take no slot at all.
+                worker.status = CANCELLED
+                worker.error = worker.error or "cancelled before start"
+                worker.crash_reason = crash_reason_for(worker.error)
+                worker.finished_at = worker.finished_at or time.time()
+                self._progress("worker_cancelled", self._worker_event(run, worker))
+                return self._outcome(run, worker)
+
+            entered = self._admission_gate().enter(
+                admitted,
+                on_queued=on_queued,
+                cancelled=lambda _worker=worker: _worker.cancel_requested or _worker.status == CANCELLED,
+            )
+            if not entered:
+                # Cancelled while queued: enter() abandoned the ticket without
+                # taking a slot, so there is nothing to leave.
+                worker.status = CANCELLED
+                worker.error = worker.error or "cancelled while queued"
+                worker.crash_reason = crash_reason_for(worker.error)
+                worker.finished_at = worker.finished_at or time.time()
+                self._progress("worker_cancelled", self._worker_event(run, worker))
+                return self._outcome(run, worker)
+            if worker.cancel_requested or worker.status == CANCELLED:
+                self._admission_gate().leave(admitted)
+                worker.status = CANCELLED
+                worker.error = worker.error or "cancelled"
+                worker.crash_reason = crash_reason_for(worker.error)
+                worker.finished_at = time.time()
+                self._progress("worker_cancelled", self._worker_event(run, worker))
+                return self._outcome(run, worker)
+            worker.status = RUNNING
+            self._progress("worker_running", self._worker_event(run, worker))
             try:
+                # Fresh attempt baseline: a resume/new launch must ignore old
+                # sessions, old activity and give-up rows from earlier attempts.
+                worker.attempt_started_at = time.time()
+                worker.activity_session = ""
+                worker.last_activity_at = 0.0
                 handle = service.launch(request)
                 worker.handle = handle
                 self._capture_activity_session(worker)
@@ -1536,7 +1734,7 @@ class OmoEngine:
                     # Stop the child before failing the hop: a stalled worker keeps
                     # spending tokens on the provider side even when nobody reads it.
                     self._cancel_child(service, handle, stopped)
-                    raise WatchdogStop(stopped)
+                    raise WatchdogStop(stopped, timed_out=worker_timed_out(stopped))
                 worker.result = result
                 if not self._result_failed(result):
                     silent_error = self._no_output_failure(worker)
@@ -1573,10 +1771,12 @@ class OmoEngine:
                 error = self._result_error(result)
             except WatchdogStop as exc:
                 error = str(exc)
-                if not stall_retried and not worker.cancel_requested and not hop_dead(error):
+                timed_out = bool(getattr(exc, "timed_out", False)) or worker_timed_out(error)
+                if not timed_out and not stall_retried and not worker.cancel_requested and not hop_dead(error):
                     # One resume on the same model before the hop fails: the brief says
                     # where the child stopped, so the retry does not start from zero.
-                    # A hop that never streamed has no such place, so it is not resumed.
+                    # A hard timeout is not a stall and must not resume the same model;
+                    # a hop that never streamed has no such place and is not resumed.
                     stall_retried = True
                     request = self._resume_request(request)
                     continue
@@ -1735,6 +1935,14 @@ class OmoEngine:
     def _stage_key(worker: Worker) -> tuple[str, str]:
         return worker.agent_name, (worker.task or "").strip()
 
+    @staticmethod
+    def _retry_root_run_id(worker: Worker) -> str:
+        """The run a worker's ticket belongs to for cross-run dedupe."""
+        return (
+            str(getattr(worker, "retry_root_run_id", "") or "").strip()
+            or str(getattr(worker, "run_id", "") or "").strip()
+        )
+
     def _attempts_exhausted(self, worker: Worker) -> bool:
         budget = self._max_attempts_per_agent()
         if budget <= 0:
@@ -1848,7 +2056,7 @@ class OmoEngine:
         hop = self._hop_seconds()
         abandoned = self._abandoned_model_call_seconds()
         slice_seconds = self._slice_seconds()
-        started = time.time()
+        started = self._attempt_baseline(worker)
         deadline = started + total
         # The child cannot be idle for longer than it has existed.
         last_activity = started
@@ -1863,15 +2071,17 @@ class OmoEngine:
             result = service.result(handle)
             if _result_ready(result):
                 return result, ""
-            activity = self._activity_at(worker)
+            activity = _finite_epoch(self._activity_at(worker))
             if activity is not None:
                 saw_activity = True
                 last_activity = max(last_activity, activity)
                 worker.last_activity_at = activity
                 self._emit_activity_transcript(worker, self._config("activity_profiles_dir", None))
             idle = max(0.0, time.time() - last_activity)
-            abandoned_at = self._model_wait_abandoned_at(worker)
-            if abandoned_at is not None and abandoned > 0:
+            abandoned_at = _finite_epoch(self._model_wait_abandoned_at(worker))
+            # A give-up row from an earlier attempt (including the attempt that
+            # was just stalled and resumed) says nothing about this child.
+            if abandoned_at is not None and abandoned_at >= started and abandoned > 0:
                 idle_since_abandon = max(0.0, time.time() - abandoned_at)
                 if idle_since_abandon >= abandoned:
                     # The harness's own give-up row is proof the provider already
@@ -1902,7 +2112,7 @@ class OmoEngine:
         except Exception:
             pass
 
-    def _model_wait_abandoned_at(self, worker: Worker) -> float | None:
+    def _model_wait_abandoned_at(self, worker: Worker) -> Any:
         """When the pinned session's newest row is the harness's own give-up text, else None.
 
         Read-only and best-effort like `_activity_at`: no session, no store, or any
@@ -2089,8 +2299,11 @@ class OmoEngine:
             self._self_patch_sessions.add(key)
             return True
 
-    def _maybe_dispatch_self_patch(self, worker: Worker) -> None:
+    def _maybe_dispatch_self_patch(self, worker: Worker) -> bool:
         """Auto-dispatch a diagnostic follow-up for a FAILED/INTERRUPTED worker.
+
+        Returns True only when a follow-up dispatch was actually issued, so a
+        caller counting dispatches never counts a skipped or failed candidate.
 
         Recursion guard first, unconditionally: a worker that is itself a
         self-patch follow-up (tagged ``origin=SELF_PATCH_ORIGIN`` at dispatch
@@ -2113,11 +2326,11 @@ class OmoEngine:
         that just finished.
         """
         if worker.origin == SELF_PATCH_ORIGIN:
-            return
+            return False
         if not bool(self._config("self_patch_enabled", True)):
-            return
+            return False
         if self._provider_exhausted(worker):
-            return
+            return False
         try:
             task = build_self_patch_task(
                 run_id=worker.run_id,
@@ -2126,9 +2339,9 @@ class OmoEngine:
                 crash_reason=worker.crash_reason,
             )
             if task is None:
-                return
+                return False
             if not self._claim_diagnostic_slot(worker):
-                return
+                return False
             self.dispatch(
                 goal=task["goal"],
                 category="deep",
@@ -2137,8 +2350,9 @@ class OmoEngine:
                 title=task.get("title"),
                 origin=SELF_PATCH_ORIGIN,
             )
+            return True
         except Exception:
-            return
+            return False
 
     def _spawn_deferred_self_patch_dispatch(self) -> None:
         """Drain the self-patch backlog `_restore()` queued, off this thread.
@@ -2174,10 +2388,11 @@ class OmoEngine:
         dispatched = 0
         for worker in workers:
             try:
-                self._maybe_dispatch_self_patch(worker)
+                did_dispatch = self._maybe_dispatch_self_patch(worker)
             except Exception:  # noqa: BLE001 - one bad worker must not drop the rest
                 continue
-            dispatched += 1
+            if did_dispatch:
+                dispatched += 1
         logger.info(
             "omo: dispatched %d deferred self-patch diagnostic(s) after gateway startup",
             dispatched,
@@ -2194,6 +2409,8 @@ class OmoEngine:
             self._retry_coordinator = RetryCoordinator(
                 dispatch=self.dispatch,
                 reverify=self._reverify,
+                has_live_run=self.has_live_run,
+                cancel_duplicates=self.cancel_auto_retry_duplicates,
                 backoff=lambda attempt: exponential_backoff_with_jitter(
                     attempt,
                     base=float(self._config("retry_backoff_base_seconds", DEFAULT_BACKOFF_BASE_SECONDS)),
@@ -2202,6 +2419,102 @@ class OmoEngine:
                 ),
             )
         return self._retry_coordinator
+
+    def has_live_run(self, worker: Worker) -> bool:
+        """True when another unfinished worker already holds this ticket/task key.
+
+        Thread-safe snapshot over ``self.runs``. Ticket identity is the pair
+        (originating run, ``worker.task_id``) when set — a graph's default
+        ``task-1`` from one run must never suppress an unrelated run's retry — and
+        a plain dispatch falls back to ``_stage_key`` (agent plus title/task key).
+        The failed worker itself never counts as the live duplicate.
+        """
+        task_id = str(getattr(worker, "task_id", "") or "").strip()
+        root = self._retry_root_run_id(worker)
+        key = _stage_key(worker)
+        with self._runs_lock:
+            runs = list(self.runs.values())
+        for run in runs:
+            for other in list(run.workers):
+                if other is worker:
+                    continue
+                if other.status not in UNFINISHED:
+                    continue
+                if task_id:
+                    if (
+                        self._retry_root_run_id(other) == root
+                        and str(getattr(other, "task_id", "") or "").strip() == task_id
+                    ):
+                        return True
+                elif _stage_key(other) == key:
+                    return True
+        return False
+
+    def cancel_auto_retry_duplicates(self, winner: Worker) -> list[str]:
+        """Cancel unfinished auto_retry-origin workers for a succeeded ticket.
+
+        Only workers with the same non-empty ``task_id`` under the same
+        originating root run (``retry_root_run_id`` or own ``run_id``) and
+        ``origin == AUTO_RETRY_ORIGIN`` are touched: the winner and any direct
+        or user dispatch are never cancelled, and a same-numbered ticket in an
+        unrelated run is left alone. Best-effort — a failing cancel call is
+        swallowed so reporting the success is never blocked.
+        """
+        task_id = str(getattr(winner, "task_id", "") or "").strip()
+        if not task_id:
+            return []
+        root = self._retry_root_run_id(winner)
+        cancelled: list[str] = []
+        handles: list[Any] = []
+        touched: list[Run] = []
+        cancelled_events: list[tuple[Run, Worker]] = []
+        with self._runs_lock:
+            for run in list(self.runs.values()):
+                for worker in list(run.workers):
+                    if worker is winner:
+                        continue
+                    if worker.origin != AUTO_RETRY_ORIGIN:
+                        continue
+                    if str(getattr(worker, "task_id", "") or "").strip() != task_id:
+                        continue
+                    if self._retry_root_run_id(worker) != root:
+                        continue
+                    if worker.status not in UNFINISHED:
+                        continue
+                    worker.cancel_requested = True
+                    worker.status = CANCELLED
+                    worker.finished_at = worker.finished_at or time.time()
+                    cancelled.append(worker.run_id)
+                    touched.append(run)
+                    cancelled_events.append((run, worker))
+                    if worker.handle is not None:
+                        handles.append(worker.handle)
+        # Stop the cancelled children outside the registry lock so a slow
+        # lifecycle cancel cannot stall engine lookups; failures are swallowed.
+        for handle in handles:
+            try:
+                self._service().cancel(handle, reason="superseded by succeeded worker")
+            except Exception:
+                pass
+        # Settle the status board too: the run is terminal, so it releases its pin.
+        for run, worker in cancelled_events:
+            try:
+                self._progress("worker_cancelled", self._worker_event(run, worker))
+            except Exception:
+                pass
+        if cancelled:
+            # Wake queued auto-retry waiters so they can abandon their tickets.
+            self._admission_gate().notify()
+            try:
+                self._persist()
+            except Exception:
+                pass
+            for run in touched:
+                try:
+                    self._release_if_settled(run)
+                except Exception:
+                    pass
+        return cancelled
 
     def _reverify(self, worker: Worker) -> dict[str, Any]:
         """Re-run artifact verification only for VERIFIER_MISMATCH — never the task.
@@ -2245,6 +2558,9 @@ class OmoEngine:
         try:
             coordinator = self._get_retry_coordinator()
             if worker.status == SUCCEEDED and worker.task_id:
+                # A succeeded ticket wins: cancel leftover auto_retry duplicates
+                # first, then unblock anything waiting on this parent.
+                coordinator.on_worker_succeeded(worker)
                 coordinator.on_parent_succeeded(worker.task_id)
                 return
             escalation = coordinator.evaluate(run, worker)
@@ -2556,7 +2872,7 @@ class OmoEngine:
         service = self._service()
         cancelled = 0
         for worker in run.workers:
-            if worker.status not in (PENDING, RUNNING):
+            if worker.status not in (PENDING, QUEUED, RUNNING):
                 continue
             worker.cancel_requested = True
             if worker.handle is not None:
@@ -2565,7 +2881,13 @@ class OmoEngine:
                 except Exception:
                     pass
             worker.status = CANCELLED
+            self._progress("worker_cancelled", self._worker_event(run, worker))
             cancelled += 1
+        if cancelled:
+            # A worker blocked in the admission queue checks its predicate only
+            # when woken; wake it now so the abandoned ticket never head-of-lines
+            # later arrivals behind it.
+            self._admission_gate().notify()
         self._release_if_settled(run)
         self._persist()
         # Cancelling settles the run, so the caller hears about it here rather than
@@ -2604,4 +2926,10 @@ class OmoEngine:
             # A plugin unload can outlive this process's registry, and a dock row
             # pointing at a dead writer is worse than no row at all.
             self._settle_host_rows(run)
+        # Every hold this engine took is released even if its run is no longer in
+        # the registry; holds belonging to another engine are never touched.
+        with self._held_runs_lock:
+            remaining = list(self._held_runs)
+        for run_id in remaining:
+            self._release_held_run(run_id)
         self._persist()

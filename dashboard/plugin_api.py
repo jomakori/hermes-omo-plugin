@@ -35,7 +35,7 @@ _MAX_TRANSCRIPT_LIMIT = 1000
 # Fallback status labels used only when ``orchestrator.models`` itself cannot
 # be imported (e.g. a bare FastAPI test harness) — kept in sync with the real
 # constants by name, never redefined independently of them when available.
-_FALLBACK_UNFINISHED = ("PENDING", "RUNNING", "RETRYING")
+_FALLBACK_UNFINISHED = ("PENDING", "QUEUED", "RUNNING", "RETRYING")
 _FALLBACK_FAILED = "FAILED"
 _FALLBACK_CANCELLED = "CANCELLED"
 _FALLBACK_UNAUTHENTICATED = "UNAUTHENTICATED"

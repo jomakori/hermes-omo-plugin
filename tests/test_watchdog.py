@@ -323,6 +323,107 @@ def test_a_stalled_child_gets_one_resume_before_the_hop_fails():
     assert len(lifecycle.launches) == 2, "one resume, then the stall fails the hop"
 
 
+def test_a_resumed_child_activity_is_read_from_its_new_session(tmp_path):
+    """A resume must pick up the new child session, not stay pinned to the old one.
+
+    The first child writes once, goes quiet and is stalled. The resumed launch
+    starts a new session that keeps writing. The watchdog must see that new
+    session's activity instead of reading the old session's stale timestamp and
+    killing the resumed child after one stall interval.
+    """
+    profiles = tmp_path / "profiles"
+
+    class ResumedActivityLifecycle:
+        def __init__(self):
+            self.launches = []
+            self.waits = 0
+            self.cancelled = []
+            self.handle = None
+            self.sessions = []
+            self.agent_name = "hephaestus"
+
+        def _db(self, agent):
+            import sqlite3
+
+            root = profiles / agent
+            root.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(root / "state.db")
+            conn.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, started_at REAL)")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS messages (session_id TEXT, role TEXT, content TEXT, "
+                "tool_calls TEXT, timestamp REAL)"
+            )
+            return conn
+
+        def _agent(self, request):
+            return request.metadata.get("omo_agent", "hephaestus")
+
+        def launch(self, request):
+            self.waits = 0
+            index = len(self.launches) + 1
+            self.launches.append(request.model)
+            session = f"s{index}"
+            self.sessions.append(session)
+            self.agent_name = self._agent(request)
+            conn = self._db(self.agent_name)
+            now = time.time()
+            conn.execute("INSERT INTO sessions VALUES (?, ?)", (session, now))
+            conn.execute(
+                "INSERT INTO messages VALUES (?, 'assistant', 'working', NULL, ?)",
+                (session, now if index > 1 else now - 600),
+            )
+            conn.commit()
+            conn.close()
+            self.handle = FakeHandle(request.model)
+            return self.handle
+
+        def wait(self, handle, *, timeout_seconds=None):
+            time.sleep(0.005)
+            self.waits += 1
+            if len(self.launches) >= 2:
+                conn = sqlite3.connect(profiles / self.agent_name / "state.db")
+                conn.execute(
+                    "INSERT INTO messages VALUES (?, 'assistant', 'still working', NULL, ?)",
+                    (self.sessions[-1], time.time()),
+                )
+                conn.commit()
+                conn.close()
+            return None
+
+        def result(self, handle):
+            if len(self.launches) < 2 or self.waits < 30:
+                return {"ready": False}
+            return {"ready": True, "summary": "done", "model": handle.model}
+
+        def status_of(self, handle):
+            return True
+
+        def cancel(self, handle, *, reason=""):
+            self.cancelled.append(reason)
+            return None
+
+    lifecycle = ResumedActivityLifecycle()
+    _, engine = make_engine(
+        lifecycle,
+        {
+            "activity_profiles_dir": str(profiles),
+            "worker_stall_seconds": 0.3,
+            "worker_timeout_seconds": 5,
+            "auto_retry_enabled": False,
+            "self_patch_enabled": False,
+        },
+    )
+
+    out = engine.dispatch(goal="scan the repo", target="explore")
+
+    worker = engine.runs[out["run_id"]].workers[0]
+    assert out["status"] == "succeeded", out.get("error")
+    assert len(lifecycle.launches) == 2, "one stall resume, then the resumed child must survive"
+    assert lifecycle.sessions == ["s1", "s2"]
+    assert worker.activity_session == "s2", "the resumed attempt must re-pin the new child session"
+    assert worker.last_activity_at > worker.attempt_started_at, "fresh resumed activity must be seen"
+
+
 def test_the_stall_default_is_900_seconds_not_360():
     """The default must sit well clear of a deep-agent's quiet reasoning hops
     (minutes with no tool call) while staying comfortably under the 1800s
@@ -437,14 +538,18 @@ def _give_up_store(tmp_path, age_seconds):
 
 
 def test_a_hung_model_call_fails_fast_and_names_the_provider(tmp_path):
-    """A give-up row past its bound is a verdict, and it must arrive quickly."""
+    """A give-up row past its bound is a verdict, and it must arrive quickly.
+
+    The row must belong to the current launch attempt: the engine records the
+    attempt baseline before launch and ignores older rows.
+    """
     lifecycle = SlowLifecycle(slices=10_000)
     _, engine = make_engine(
         lifecycle,
-        {"worker_stall_seconds": 900, "worker_timeout_seconds": 900, "abandoned_model_call_seconds": 120},
+        {"worker_stall_seconds": 900, "worker_timeout_seconds": 900, "abandoned_model_call_seconds": 0.05},
     )
     engine._activity_at = lambda worker: None  # nothing else is claiming liveness
-    engine._model_wait_abandoned_at = lambda worker: time.time() - 200
+    engine._model_wait_abandoned_at = lambda worker: worker.attempt_started_at
     engine._emit_activity_transcript = lambda *a, **k: None
 
     started = time.time()
@@ -465,12 +570,87 @@ def test_a_give_up_row_younger_than_its_bound_does_not_fail_the_worker(tmp_path)
         {"worker_stall_seconds": 900, "worker_timeout_seconds": 5, "abandoned_model_call_seconds": 600},
     )
     engine._activity_at = lambda worker: None
-    engine._model_wait_abandoned_at = lambda worker: time.time() - 5
+    engine._model_wait_abandoned_at = lambda worker: worker.attempt_started_at
     engine._emit_activity_transcript = lambda *a, **k: None
 
     out = engine.dispatch(goal="scan the repo", target="explore")
 
-    assert "provider hang" not in (out.get("error") or ""), "a row inside the bound is not yet a verdict"
+    assert out["status"] == "succeeded"
+    assert "provider hang" not in (out.get("error") or ""), "a current row inside the bound is not yet a verdict"
+
+
+def test_a_stale_give_up_row_from_an_earlier_attempt_is_ignored():
+    """A row written before this launch attempt says nothing about this child."""
+    lifecycle = SlowLifecycle(slices=3)
+    _, engine = make_engine(
+        lifecycle,
+        {
+            "worker_stall_seconds": 900,
+            "worker_timeout_seconds": 5,
+            "abandoned_model_call_seconds": 0.01,
+            "auto_retry_enabled": False,
+            "self_patch_enabled": False,
+        },
+    )
+    engine._activity_at = lambda worker: None
+    engine._model_wait_abandoned_at = lambda worker: time.time() - 200
+    engine._emit_activity_transcript = lambda *a, **k: None
+
+    out = engine.dispatch(goal="scan the repo", target="explore")
+
+    assert out["status"] == "succeeded", out
+    assert "provider hang" not in (out.get("error") or "")
+    assert len(lifecycle.launches) == 1
+
+
+def test_unparsable_give_up_timestamps_are_ignored_safely():
+    lifecycle = SlowLifecycle(slices=3)
+    _, engine = make_engine(
+        lifecycle,
+        {
+            "worker_stall_seconds": 900,
+            "worker_timeout_seconds": 5,
+            "abandoned_model_call_seconds": 0.01,
+            "auto_retry_enabled": False,
+            "self_patch_enabled": False,
+        },
+    )
+    engine._activity_at = lambda worker: None
+    engine._model_wait_abandoned_at = lambda worker: "not-a-timestamp"
+    engine._emit_activity_transcript = lambda *a, **k: None
+
+    out = engine.dispatch(goal="scan the repo", target="explore")
+
+    assert out["status"] == "succeeded", out
+    assert len(lifecycle.launches) == 1
+
+
+def test_a_hard_timeout_does_not_resume_and_classifies_as_timeout():
+    """The hard worker cap is a timeout, not a stall, and fails the hop."""
+    from types import SimpleNamespace
+
+    from orchestrator.retry_policy import TIMEOUT, classify_failure
+
+    lifecycle = SlowLifecycle(slices=10_000)
+    _, engine = make_engine(
+        lifecycle,
+        {
+            "worker_timeout_seconds": 0.05,
+            "worker_stall_seconds": 0,
+            "auto_retry_enabled": False,
+            "self_patch_enabled": False,
+        },
+    )
+    engine._activity_at = lambda worker: None
+    engine._model_wait_abandoned_at = lambda worker: None
+
+    out = engine.dispatch(goal="scan the repo", target="explore")
+
+    assert out["status"] == "failed"
+    assert len(lifecycle.launches) == 1, "a hard timeout must not stall-resume the same model"
+    assert "timeout" in out["error"]
+    assert "provider hang" not in out["error"]
+    assert classify_failure(SimpleNamespace(status="FAILED", error=out["error"])) == TIMEOUT
 
 
 def test_the_give_up_reader_speaks_the_real_store(tmp_path):
