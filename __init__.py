@@ -151,12 +151,12 @@ def register(ctx: Any) -> None:
         probe=gateway_probe_transport(),
     )
 
-    # The live status message: one Discord message per run, edited in place as the
-    # run moves. Built before the tools so the very first transition is captured.
-    notifier = _status_notifier(ctx, engine)
-    if notifier is not None:
-        engine.set_status_notifier(notifier)
-        notifier.start()
+    notifier: StatusNotifier | None = None
+
+    def _teardown() -> None:
+        if notifier is not None:
+            notifier.stop()
+        engine.shutdown()
 
     ctx.register_tool(
         name="omo",
@@ -215,18 +215,15 @@ def register(ctx: Any) -> None:
         persona = AGENTS_DIR / f"{name}.md"
         if persona.is_file():
             _register_optional(ctx, "register_skill", name, persona, description=f"Full OMO persona for {name}")
-    _register_optional(ctx, "on_unload", _make_teardown(engine, notifier))
-
-
-def _make_teardown(engine: OmoEngine, notifier: StatusNotifier | None) -> Any:
-    """One unload callback: stop the status worker, then settle the runs."""
-
-    def _teardown() -> None:
-        if notifier is not None:
-            notifier.stop()
-        engine.shutdown()
-
-    return _teardown
+    _register_optional(ctx, "on_unload", _teardown)
+    # The live status message is built and attached only once every surface is
+    # registered, and its inherited-message settles are queued for the worker
+    # thread: registration must never block on status delivery (the host's 60s
+    # load timeout discards everything registered after a blocking call).
+    notifier = _status_notifier(ctx, engine)
+    if notifier is not None:
+        engine.set_status_notifier(notifier)
+        notifier.start()
 
 
 __all__ = ["register", "PLUGIN_KEY", "GuardError", "check_delegation"]

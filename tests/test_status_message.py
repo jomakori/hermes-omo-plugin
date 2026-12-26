@@ -184,6 +184,7 @@ def test_cycling_line_only_under_the_running_run_row():
 def test_status_emoji_table_matches_the_legend():
     assert STATUS_EMOJI == {
         "pending": "⏳",
+        "queued": "⌛",
         "current": "🔁",
         "running": "🔁",
         "done": "✅",

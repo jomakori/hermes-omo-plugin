@@ -75,6 +75,7 @@ from orchestrator.status_rotation import ROTATE_INTERVAL_SECONDS
 # drop a row.
 STATUS_EMOJI: dict[str, str] = {
     "pending": "⏳",
+    "queued": "⌛",
     "current": "🔁",
     "running": "🔁",
     "done": "✅",
@@ -339,6 +340,11 @@ def _run_extra(status: str, phase: dict[str, Any], model: str, label: str = "") 
         return _cut(phase.get("duration"), DEFAULT_MAX_CAUSE_CHARS)
     if status in _RUN_CAUSE:
         return _cut(phase.get("cause") or phase.get("detail"), DEFAULT_MAX_CAUSE_CHARS)
+    if status == "queued":
+        position = phase.get("queue_position")
+        head = f"position {int(position)}" if position else "waiting for a slot"
+        waiting = str(phase.get("waiting") or "").strip()
+        return f"{head} ({waiting})" if waiting else head
     if status == "pending":
         # D2: a block that never reached "current" must not render as a static
         # placeholder forever. `waiting` (when the caller supplies it) is the

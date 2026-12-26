@@ -222,7 +222,8 @@ class TaskGraph:
             run.workers.append(worker)
         # Where the session's replies land, captured before the worker threads run.
         session.apply_route(run, session.current_route())
-        engine.runs[run.run_id] = run
+        with engine._runs_lock:
+            engine.runs[run.run_id] = run
         engine._persist()
         engine._progress(
             "run_created",

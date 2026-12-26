@@ -165,6 +165,28 @@ def record_with_pin(path, message_id="persisted-1"):
     return record["run_id"]
 
 
+def record_terminal_pin(path, message_id="persisted-1", status="FAILED"):
+    """A record whose run already ended but still carries a stale pin."""
+    bind_session_value = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    record = bind_session_value["runs"][0]
+    record["workers"][0]["status"] = status
+    record["workers"][0]["finished_at"] = 1234.0
+    record["workers"][0]["error"] = "boom" if status == "FAILED" else ""
+    record["status_message_id"] = message_id
+    record["status_pinned_id"] = message_id
+    pathlib.Path(path).write_text(json.dumps(bind_session_value), encoding="utf-8")
+    return record["run_id"]
+
+
+def seed_terminal_pin(path, message_id="persisted-1", status="FAILED"):
+    """Dispatch once, then rewrite the record as a terminal run with a stale pin."""
+    engine = make_engine(path)
+    engine.dispatch(goal="fix the flaky test", target="hephaestus")
+    engine._persist()
+    del engine
+    return record_terminal_pin(path, message_id, status)
+
+
 def seed_run(path, message_id="persisted-1"):
     """Dispatch once so the record exists, then leave it the way a dead process did."""
     engine = make_engine(path)
@@ -237,6 +259,42 @@ def test_the_sweep_is_one_pass_not_a_tick(tmp_path, monkeypatch):
     assert len(first.settled) == 1
     # A second attach repaints nothing: the run was already finished once.
     assert second.settled == []
+
+
+def test_a_terminal_run_with_a_stale_pin_is_settled_once_on_restart(tmp_path, monkeypatch):
+    path = tmp_path / "runs.json"
+    bind_session(monkeypatch, "sess-gone")
+    run_id = seed_terminal_pin(path, status="FAILED")
+    unbind_session(monkeypatch)
+
+    restarted = make_engine(path)
+    assert restarted.runs[run_id].workers[0].status == "FAILED"
+    first = FakeNotifier()
+    restarted.set_status_notifier(first)
+    second = FakeNotifier()
+    restarted.set_status_notifier(second)
+
+    assert [run for run, _id, _events in first.settled] == [run_id]
+    assert first.settled[0][1] == "persisted-1"
+    events = first.settled[0][2]
+    assert [event for event, _payload in events] == ["worker_failed"]
+    # The stale pin is swept once; a second attach does not queue it again.
+    assert second.settled == []
+
+
+def test_a_late_notifier_also_sweeps_a_terminal_stale_pin(tmp_path, monkeypatch):
+    path = tmp_path / "runs.json"
+    bind_session(monkeypatch, "sess-gone")
+    run_id = seed_terminal_pin(path, status="CANCELLED")
+    unbind_session(monkeypatch)
+
+    restarted = make_engine(path)
+    restarted.status(run_id)  # load before any notifier exists
+    notifier = FakeNotifier()
+    restarted.set_status_notifier(notifier)
+
+    assert [run for run, _id, _events in notifier.settled] == [run_id]
+    assert notifier.settled[0][2][0][0] == "worker_cancelled"
 
 
 def test_a_run_this_process_still_holds_is_not_settled(tmp_path, monkeypatch):

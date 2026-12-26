@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -59,6 +60,16 @@ __all__ = [
 # indistinguishable from a real (slow) answer by shape alone -- only the wording marks
 # it. Matched case-insensitively because the exact phrasing varies by harness version.
 _MODEL_WAIT_ABANDONED_PATTERN = re.compile(r"waiting for model response", re.IGNORECASE)
+
+
+def _finite_stamp(value: Any) -> float | None:
+    """Parse an epoch timestamp defensively; unparsable or non-finite is None."""
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return stamp if math.isfinite(stamp) else None
+
 
 # The argument keys that name *what* a tool call is aimed at, in the order most
 # tools use them. The first present key wins; the value is what the activity line
@@ -326,10 +337,7 @@ def last_message_at(agent: str, session_id: str, profiles_dir: Any = None, profi
         return None
     if row is None or row[0] is None:
         return None
-    try:
-        return float(row[0])
-    except (TypeError, ValueError):
-        return None
+    return _finite_stamp(row[0])
 
 
 def open_tool_call_at(agent: str, session_id: str, profiles_dir: Any = None, profile: Any = None) -> float | None:
@@ -353,10 +361,7 @@ def open_tool_call_at(agent: str, session_id: str, profiles_dir: Any = None, pro
         return None
     if row is None or row[0] != "assistant" or not row[1] or row[2] is None:
         return None
-    try:
-        return float(row[2])
-    except (TypeError, ValueError):
-        return None
+    return _finite_stamp(row[2])
 
 
 def reply_pending(agent: str, session_id: str, profiles_dir: Any = None, profile: Any = None) -> bool:
@@ -415,10 +420,7 @@ def model_wait_abandoned(agent: str, session_id: str, profiles_dir: Any = None, 
         return None
     if not _MODEL_WAIT_ABANDONED_PATTERN.search(str(row[1])):
         return None
-    try:
-        return float(row[3])
-    except (TypeError, ValueError):
-        return None
+    return _finite_stamp(row[3])
 
 
 def _from_tool_calls(raw: Any) -> tuple[str, str] | None:

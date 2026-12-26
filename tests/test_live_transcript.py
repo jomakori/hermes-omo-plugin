@@ -7,15 +7,19 @@ run it describes. ``tmp_path`` is the only live dir used; ``~/.omo`` is never
 touched.
 """
 
+import asyncio
 import itertools
 import json
+import threading
+import time
 
 import pytest
+from test_engine import FakeHandle, make_engine
 
 from orchestrator import live_transcript
 from orchestrator.engine import OmoEngine, _live_payload_fields
 from orchestrator.live_transcript import LiveTranscript, for_run
-from orchestrator.models import Run
+from orchestrator.models import QUEUED, SUCCEEDED, Run
 
 
 @pytest.fixture()
@@ -136,3 +140,84 @@ def test_unconfigured_transcript_is_a_no_op_in_the_engine(tmp_path, monkeypatch)
     assert run.transcript_path is None
     assert _live_payload_fields(run) == {"live_transcripts": {}}
     assert list(tmp_path.rglob("*.jsonl")) == []
+
+
+class _ImmediateLifecycle:
+    def __init__(self):
+        self.launches = []
+
+    def launch(self, request):
+        self.launches.append((request.goal, request.model))
+        return FakeHandle(request.model)
+
+    def wait(self, handle, *, timeout_seconds=None):
+        return None
+
+    def result(self, handle):
+        return {"summary": "done", "model": handle.model}
+
+    def status_of(self, handle):
+        return True
+
+    def cancel(self, handle, *, reason=""):
+        return None
+
+
+def _transcript_rows(path):
+    if path is None or not path.is_file():
+        return []
+    return [json.loads(line) for line in _lines(path)]
+
+
+def test_a_blocked_worker_writes_queued_without_running_or_launch_until_admitted(live_dir):
+    lifecycle = _ImmediateLifecycle()
+    ctx, engine = make_engine(lifecycle, {"admission_cap": 1})
+    out = engine.dispatch(goal="wait for a slot", target="hephaestus", background=True)
+    run = engine.runs[out["run_id"]]
+    worker = run.workers[0]
+    path = engine._transcripts[run.run_id].path
+    assert worker.status == QUEUED
+
+    model = str(worker.model or "")
+    assert model
+    gate = engine._admission_gate()
+    gate.enter(model)
+    thread = threading.Thread(target=lambda: asyncio.run(ctx.spawned[0]), daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            rows = _transcript_rows(path)
+            if any(row.get("kind") == "status" and str(row.get("text", "")).endswith("-> QUEUED") for row in rows):
+                break
+            time.sleep(0.005)
+        rows = _transcript_rows(path)
+        statuses = [row["text"] for row in rows if row.get("kind") == "status"]
+        assert any(text.endswith("-> QUEUED") for text in statuses)
+        assert not any(text.endswith("-> RUNNING") for text in statuses)
+        worker_launches = [row for row in rows if row.get("kind") == "launch" and row.get("agent") == "hephaestus"]
+        assert worker_launches == []
+        assert lifecycle.launches == []
+        assert worker.status == QUEUED
+    finally:
+        gate.leave(model)
+
+    thread.join(10)
+    assert not thread.is_alive()
+    assert worker.status == SUCCEEDED
+    rows = _transcript_rows(path)
+    queued_row = next(
+        index
+        for index, row in enumerate(rows)
+        if row.get("kind") == "status" and str(row.get("text", "")).endswith("-> QUEUED")
+    )
+    running_row = next(
+        index
+        for index, row in enumerate(rows)
+        if row.get("kind") == "status" and str(row.get("text", "")).endswith("-> RUNNING")
+    )
+    launch_row = next(
+        index for index, row in enumerate(rows) if row.get("kind") == "launch" and row.get("agent") == "hephaestus"
+    )
+    assert queued_row < running_row < launch_row
+    assert lifecycle.launches == [("wait for a slot", model)]
